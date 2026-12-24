@@ -34,7 +34,7 @@ bool oneStep(Session& s, const char* what, const std::function<void()>& f) {
 juce::Component* modal() { Driver::pump(30); return juce::Component::getCurrentlyModalComponent(); }
 /** drives an open popup menu with the keyboard */
 bool popup(int downs, bool enter = true) {
-    auto* m = modal(); if (!m) return false; for (int i = 0; i < downs; i++) m->keyPressed(juce::KeyPress(juce::KeyPress::downKey)); m->keyPressed(juce::KeyPress(enter ? juce::KeyPress::returnKey : juce::KeyPress::escapeKey)); Driver::pump(60); return true;
+    auto* m = modal(); for (int i = 0; !m && i < 40; i++) m = modal(); if (!m) return false; for (int i = 0; i < downs; i++) m->keyPressed(juce::KeyPress(juce::KeyPress::downKey)); m->keyPressed(juce::KeyPress(enter ? juce::KeyPress::returnKey : juce::KeyPress::escapeKey)); Driver::pump(60); return true;
 }
 tk::Audio render(Session& s, int pattern = 0, double sr = 44100, double tail = 1) { tk::RenderOptions o; o.pattern = pattern; o.sampleRate = sr; o.tail = tail; return tk::renderOffline(s.project(), o); }
 float peak(const tk::Audio& a, double from, double to) { float m = 0; for (int i = std::max(0, (int)(from * a.sampleRate)); i < std::min((int)a.l.size(), (int)(to * a.sampleRate)); i++) m = std::max(m, std::abs(a.l[(size_t)i])); return m; }

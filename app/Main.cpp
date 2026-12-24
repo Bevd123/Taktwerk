@@ -16,7 +16,7 @@ private:
     ui::Session& s; double rate = 44100, at = 0; tk::Engine* cur = nullptr; juce::SpinLock el, pl; tk::SamplePtr prev;
 };
 struct App final : juce::JUCEApplication {
-    struct Window final : juce::DocumentWindow { Window(ui::MainView* v) : DocumentWindow("Taktwerk", ui::col::panel, allButtons) { setUsingNativeTitleBar(true); setContentOwned(v, true); setResizable(true, true); setResizeLimits(900, 560, 6000, 4000); if (auto* d = juce::Desktop::getInstance().getDisplays().getPrimaryDisplay()) { const auto a = d->userArea; centreWithSize(std::min(getWidth(), a.getWidth()), std::min(getHeight(), a.getHeight() - 30)); } setVisible(true); } void closeButtonPressed() override { juce::JUCEApplication::getInstance()->systemRequestedQuit(); } };
+    struct Window final : juce::DocumentWindow { Window(ui::MainView* v) : DocumentWindow("Taktwerk", ui::col::panel, allButtons) { setUsingNativeTitleBar(true); setContentOwned(v, true); setResizable(true, true); setResizeLimits(900, 560, 6000, 4000); if (auto* d = juce::Desktop::getInstance().getDisplays().getPrimaryDisplay()) { const auto a = d->userArea; centreWithSize(std::min(getWidth(), a.getWidth()), std::min(getHeight(), a.getHeight() - 80)); } setVisible(true); } void closeButtonPressed() override { juce::JUCEApplication::getInstance()->systemRequestedQuit(); } };
     std::unique_ptr<ui::Look> look; std::unique_ptr<ui::Session> s; std::unique_ptr<Host> host; std::unique_ptr<Window> w;
     const juce::String getApplicationName() override { return "Taktwerk"; } const juce::String getApplicationVersion() override { return TK_VERSION; } bool moreThanOneInstanceAllowed() override { return true; }
     void initialise(const juce::String&) override {
