@@ -50,7 +50,7 @@ target_include_directories(tkengine PUBLIC engine/include libs)
 target_compile_definitions(tkengine PRIVATE TK_ASSETS_DIR="${CMAKE_SOURCE_DIR}/assets")
 if(MSVC)
   target_compile_options(tkengine PUBLIC /utf-8 /bigobj $<$<BOOL:${TK_AVX2}>:/arch:AVX2>)
-  target_compile_options(tkengine PRIVATE /fp:contract)
+  target_compile_options(tkengine PRIVATE /fp:precise)   # not /fp:contract: it broke the equal power fades and block split invariance
   target_compile_definitions(tkengine PUBLIC NOMINMAX _USE_MATH_DEFINES)
 else()
   target_compile_options(tkengine PUBLIC $<$<BOOL:${TK_AVX2}>:-march=x86-64-v3>)

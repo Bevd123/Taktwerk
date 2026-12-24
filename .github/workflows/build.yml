@@ -1,5 +1,8 @@
 name: Build
-on: [push, workflow_dispatch]
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
@@ -26,12 +29,15 @@ jobs:
           Add-Type -AssemblyName System.Windows.Forms, System.Drawing
           $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds; $i = New-Object System.Drawing.Bitmap $b.Width, $b.Height
           [System.Drawing.Graphics]::FromImage($i).CopyFromScreen(0, 0, 0, 0, $i.Size); $i.Save("$pwd/screen.jpg", [System.Drawing.Imaging.ImageFormat]::Jpeg)
-          "SCREEN:" + [Convert]::ToBase64String([IO.File]::ReadAllBytes("$pwd/screen.jpg"))
+          $s = [Convert]::ToBase64String([IO.File]::ReadAllBytes("$pwd/screen.jpg")); for ($k = 0; $k -lt $s.Length; $k += 4000) { "SCREEN:" + $s.Substring($k, [Math]::Min(4000, $s.Length - $k)) }
           $null = $p.CloseMainWindow(); if (-not $p.WaitForExit(10000)) { $p.Kill(); throw "Taktwerk did not close" }
           "closed with code $($p.ExitCode)"
       - run: cmake --build build --config Release --parallel
       - run: build\Release\tk-tests.exe
+      - run: build\Release\tk.exe bench assets\demos\nachtfahrt.json
+        if: success() || failure()
       - run: build\app\Release\tk-ui-tests.exe
+        if: success() || failure()
   linux:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -41,3 +47,4 @@ jobs:
       - run: cmake -S . -B build -G Ninja -DTK_APP=ON && ninja -C build
       - run: build/tk-tests
       - run: xvfb-run -a -s "-screen 0 1920x1200x24" build/app/tk-ui-tests
+        if: success() || failure()

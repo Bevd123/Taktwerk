@@ -61,7 +61,7 @@ TEST_CASE("sample editor: long songs, sizes and paint time" * doctest::skip(!std
     paint(); auto t = std::chrono::steady_clock::now(); for (int i = 0; i < 20; i++) paint(); const double cached = ms(t) / 20; t = std::chrono::steady_clock::now(); for (int i = 0; i < 10; i++) { e.setView(i * .5, i * .5 + 20); paint(); } const double zooming = ms(t) / 10;
     MESSAGE("editor full paint " << cached << " ms cached, " << zooming << " ms while scrolling"); CHECK(cached < 8);
 }
-TEST_CASE("sample editor: the grid without a known tempo does not block; undo brings tempo and first bar back") {
+TEST_CASE("sample editor: the grid without a known tempo does not block; undo brings tempo and first bar back" * doctest::skip(!std::filesystem::exists(tk::assetsDir() + "/../reference/demos/walzwerk.wav"))) {
     Rig r; auto& s = r.s; const auto id = s.importAudio(juce::File(str(tk::assetsDir())).getSiblingFile("reference/demos/walzwerk.wav")); SampleEditor e(s, id, 0);
     const auto t0 = std::chrono::steady_clock::now(); e.slicesOnGrid(4); CHECK(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() < 100); CHECK(e.busy()); REQUIRE(waitFor([&] { return !e.busy(); })); CHECK(e.tempo() == doctest::Approx(134)); CHECK(e.slicePoints().size() > 60);
     e.setFirstBar(.5); e.stretch(2, 0); REQUIRE(waitFor([&] { return !e.busy(); })); CHECK(e.tempo() == doctest::Approx(67)); CHECK(e.firstBar() == doctest::Approx(1)); e.undo(); CHECK(e.tempo() == doctest::Approx(134)); CHECK(e.firstBar() == doctest::Approx(.5)); e.redo(); CHECK(e.tempo() == doctest::Approx(67));

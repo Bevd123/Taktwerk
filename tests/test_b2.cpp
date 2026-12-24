@@ -1,3 +1,4 @@
+#include <chrono>
 // ThreadPool, Mixer, Engine, renderOffline. The mixer checks mirror test/engine.test.cjs of the web version.
 // Test modules are injected through the mixer's factory hooks, so no real instrument or effect is needed.
 #include "doctest.h"
@@ -268,7 +269,7 @@ TEST_CASE("engine and mixer: process() does not allocate") {
     PClip u {}; u.type = PClip::Audio; u.ref = -1; u.sample = "n"; u.t = 48; u.d = 100; u.gain = 1; u.rate = 1; u.track = 2; u.insert = 5; p.clips.push_back(u);
     for (int workers : { 0, 3 }) {
         Engine e(44100, workers); e.setMode(Sequencer::Song); e.setProject(share(p)); e.setLoop(true); e.play();
-        std::vector<float> l(4096), r(4096); allocations = 0; float top = 0;
+        std::vector<float> l(4096), r(4096); std::this_thread::sleep_for(std::chrono::milliseconds(200)); /* MSVC: new worker threads first set up doctest's thread locals */ allocations = 0; float top = 0;
         for (int i = 0; i < 400; i++) {
             if (i == 100) e.noteOn(0, { 1, 50, .7f, 0, 0 });
             if (i == 120) e.noteOff(0, 1);
@@ -280,7 +281,7 @@ TEST_CASE("engine and mixer: process() does not allocate") {
             armed = true; e.process(l.data(), r.data(), 512); armed = false;
             for (float x : l) top = std::max(top, std::abs(x));
         }
-        CHECK(allocations == 0); CHECK(top > .05f); CHECK(std::isfinite(top));
+        CHECK(allocations.load() == 0); CHECK(top > .05f); CHECK(std::isfinite(top));
     }
 }
 
