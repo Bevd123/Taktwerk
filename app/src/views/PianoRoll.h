@@ -87,7 +87,7 @@ private:
     void down(const juce::MouseEvent&); void drag(const juce::MouseEvent&); void up(const juce::MouseEvent&); void hover(const juce::MouseEvent&); void leave(); void dbl(const juce::MouseEvent&); void wheel(const juce::MouseEvent&, const juce::MouseWheelDetails&);
     void miniDown(const juce::MouseEvent&); void miniDrag(const juce::MouseEvent&); void cancelDrag(); void autoScroll();
     std::unique_ptr<Op> opGrid(const Pt&, const juce::MouseEvent&); std::unique_ptr<Op> opMove(const Pt&, const std::unordered_set<int64_t>&, int64_t grab, std::unique_ptr<Session::Gesture>, bool fresh, std::vector<tk::PNote> clones = {});
-    std::unique_ptr<Op> opSize(const Pt&, const std::unordered_set<int64_t>&, int64_t grab, std::unique_ptr<Session::Gesture>); std::unique_ptr<Op> opAdd(const Pt&, bool resize);
+    std::unique_ptr<Op> opSize(const Pt&, const std::unordered_set<int64_t>&, int64_t grab, std::unique_ptr<Session::Gesture>, bool fresh = false); std::unique_ptr<Op> opAdd(const Pt&, bool resize);
     std::unique_ptr<Op> opPaint(const Pt&); std::unique_ptr<Op> opErase(const Pt&); std::unique_ptr<Op> opMute(const Pt&); std::unique_ptr<Op> opSlice(const Pt&); std::unique_ptr<Op> opMarquee(const Pt&, bool add, bool zoomRect);
     std::unique_ptr<Op> opPan(); std::unique_ptr<Op> opListen(const Pt&); std::unique_ptr<Op> opRuler(const Pt&); std::unique_ptr<Op> opTime(const Pt&); std::unique_ptr<Op> opLength(const Pt&); std::unique_ptr<Op> opKeys(const Pt&); std::unique_ptr<Op> opSplit(); std::unique_ptr<Op> opLane(const Pt&, bool straight); std::unique_ptr<Op> opVScroll(const Pt&);
     std::vector<tk::PNote> make(double t, int k, double d) const; int lockKey(int k) const; double snapped(double t, bool alt) const;

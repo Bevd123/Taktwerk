@@ -21,7 +21,12 @@ extern float parallelThreshold;
 
 // counts every allocation on any thread while armed
 namespace { std::atomic<bool> armed { false }; std::atomic<int> allocations { 0 };
-void* count(std::size_t n, std::size_t align) { if (armed.load(std::memory_order_relaxed)) allocations++; void* p = align > alignof(std::max_align_t) ? std::aligned_alloc(align, (n + align - 1) / align * align) : std::malloc(n ? n : 1); if (!p) throw std::bad_alloc(); return p; }
+#ifdef _MSC_VER
+void* alignedAlloc(std::size_t a, std::size_t n) { return _aligned_malloc(n, a); } void alignedFree(void* p) { _aligned_free(p); }
+#else
+void* alignedAlloc(std::size_t a, std::size_t n) { a = std::max(a, alignof(std::max_align_t)); return std::aligned_alloc(a, (n + a - 1) / a * a); } void alignedFree(void* p) { std::free(p); }
+#endif
+void* count(std::size_t n, std::size_t align) { if (armed.load(std::memory_order_relaxed)) allocations++; void* p = align ? alignedAlloc(align, n ? n : 1) : std::malloc(n ? n : 1); if (!p) throw std::bad_alloc(); return p; }
 }
 void* operator new(std::size_t n) { return count(n, 0); }
 void* operator new[](std::size_t n) { return count(n, 0); }
@@ -35,10 +40,10 @@ void operator delete(void* p) noexcept { std::free(p); }
 void operator delete[](void* p) noexcept { std::free(p); }
 void operator delete(void* p, std::size_t) noexcept { std::free(p); }
 void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
-void operator delete(void* p, std::align_val_t) noexcept { std::free(p); }
-void operator delete[](void* p, std::align_val_t) noexcept { std::free(p); }
-void operator delete(void* p, std::size_t, std::align_val_t) noexcept { std::free(p); }
-void operator delete[](void* p, std::size_t, std::align_val_t) noexcept { std::free(p); }
+void operator delete(void* p, std::align_val_t) noexcept { alignedFree(p); }
+void operator delete[](void* p, std::align_val_t) noexcept { alignedFree(p); }
+void operator delete(void* p, std::size_t, std::align_val_t) noexcept { alignedFree(p); }
+void operator delete[](void* p, std::size_t, std::align_val_t) noexcept { alignedFree(p); }
 
 using namespace tk;
 namespace {

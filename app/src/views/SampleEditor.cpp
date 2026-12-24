@@ -167,7 +167,7 @@ SampleEditor::SampleEditor(Session& x, std::string sid, int64_t uid) : View(x), 
 void SampleEditor::offerTempos() {
     std::vector<double> t; auto add = [&](double v) { if (v < 40 || v > 300 || t.size() >= row3.size() || std::abs(v / bpm - 1) < .02) return; for (double o : t) if (std::abs(o / v - 1) < .02) return; t.push_back(std::round(v * 100) / 100); };
     if (bpm > 0) { add(bpm / 2); add(bpm * 2); bool known = false; for (double c : candidates) known |= std::abs(c / bpm - 1) < .02 || std::abs(c / bpm - 2) < .04 || std::abs(c / bpm - .5) < .01; if (known) for (double c : candidates) add(c); }
-    auto all = t; all.insert(all.begin(), bpm); const double match = tk::st::matchingTempo(all, s.p().tempo); bool relayout = offered.empty() != t.empty(); offered = t;
+    std::vector<double> all { bpm, bpm / 2, bpm * 2 }; const double match = tk::st::matchingTempo(all, s.p().tempo); bool relayout = offered.empty() != t.empty(); offered = t;
     for (size_t i = 0; i < row3.size(); i++) {
         auto& b = *row3[i]; const bool on = i < t.size(); relayout |= b.isVisible() != on; b.setVisible(on); if (!on) continue;
         const auto label = (std::abs(t[i] / bpm - .5) < .01 ? "½ "_u : std::abs(t[i] / bpm - 2) < .04 ? "2× "_u : juce::String()) + num(t[i]) + " BPM"; relayout |= label != b.getButtonText(); b.setButtonText(label); b.setTooltip("Tempo auf " + num(t[i]) + " BPM setzen"); b.setToggleState(std::abs(t[i] - match) < .005, juce::dontSendNotification);

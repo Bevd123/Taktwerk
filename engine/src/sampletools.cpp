@@ -249,7 +249,10 @@ std::vector<double> tempoCandidates(const Sample& b, double lo, double hi) {
     return out;
 }
 double matchingTempo(const std::vector<double>& list, double project) {
-    double pick = 0, best = 1e9; for (size_t i = 0; i < list.size(); i++) { const double d = std::abs(std::log2(list[i] / project)) + .02 * (double)i; if (list[i] > 0 && project > 0 && d < best) { best = d; pick = list[i]; } } return pick;
+    if (list.empty() || list[0] <= 0 || project <= 0) return 0;
+    double pick = list[0];   // only half and double are other readings of the same beat; 2/3 and the like would not stay in time
+    for (double v : list) if ((std::abs(v / list[0] - .5) < .01 || std::abs(v / list[0] - 2) < .04) && std::abs(std::log2(v / project)) < std::abs(std::log2(pick / project))) pick = v;
+    return pick;
 }
 double detectBpm(const Sample& b, double lo, double hi) { const auto c = tempoCandidates(b, lo, hi); return c.empty() ? 0 : c[0]; }
 

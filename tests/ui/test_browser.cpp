@@ -56,8 +56,7 @@ TEST_CASE("browser: music folders, preview without import, analysis in the backg
     REQUIRE(waitFor([&] { return b.info(id) && b.info(id)->done && played == 1; })); CHECK(b.info(id)->bpm == doctest::Approx(118)); CHECK(b.info(id)->key.root == 9); CHECK(b.info(id)->key.minor); CHECK(s.p().samples.size() == n); CHECK(s.undoLabel() == undoBefore);
     CHECK(b.find(id)->sub.contains("118 BPM")); CHECK(b.find(id)->sub.contains("A-Moll")); b.frame(0, false); d.shot("browser-folder", 2);
     b.setQuery("tief"); REQUIRE(waitFor([&] { return !b.rows().empty(); })); b.setQuery({});
-    // drag that ends nowhere leaves no sample behind, one that is used keeps it
-    const auto tone = "f:" + music.getChildFile("ton.wav").getFullPathName(); auto v = b.dragPayload(tone); CHECK(dnd::is(v, "sample")); CHECK(s.p().samples.size() == n + 1); b.dragEnded(); CHECK(s.p().samples.size() == n);
+    const auto tone = "f:" + music.getChildFile("ton.wav").getFullPathName();
     b.activate(tone); CHECK(s.p().samples.size() == n + 1); s.undo(); CHECK(s.p().samples.size() == n); CHECK(s.p().channels.size() == s.project()->channels.size());
     { Browser again(s, set); again.setSize(236, 700); CHECK(again.folders().size() == 1); REQUIRE(again.find(id)); CHECK(again.find(id)->sub.contains("118 BPM")); }   // remembered
     b.removeFolder(music); CHECK(b.folders().isEmpty()); CHECK(b.find(id) == nullptr);
@@ -71,4 +70,17 @@ TEST_CASE("browser: imported songs show tempo, key and length; keyboard; demos; 
     b.setSize(360, 900); juce::Image img(juce::Image::ARGB, 360, 900, true); const auto t0 = std::chrono::steady_clock::now(); for (int i = 0; i < 20; i++) { juce::Graphics g(img); b.paintEntireComponent(g, true); } const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / 20;
     MESSAGE("browser full paint " << ms << " ms, " << b.rows().size() << " rows"); CHECK(ms < 8);
     b.activate("d:hinterhof.json"); Driver::pump(50); if (auto* w = juce::Component::getCurrentlyModalComponent()) w->exitModalState(1); REQUIRE(waitFor([&] { return s.p().title == "Hinterhof"; }, 3000)); CHECK(s.ui.song);
+}
+TEST_CASE("browser: a file drag touches the project only at the drop, and then in one step") {
+    struct Target : juce::Component, juce::FileDragAndDropTarget { Session& s; int entered = 0, left = 0; explicit Target(Session& x) : s(x) {}
+        bool isInterestedInFileDrag(const juce::StringArray&) override { return true; } void fileDragEnter(const juce::StringArray&, int, int) override { entered++; } void fileDragExit(const juce::StringArray&) override { left++; }
+        void filesDropped(const juce::StringArray& f, int, int) override { auto x = std::make_shared<tk::Sample>(); x->id = tk::ops::freshId("s"); x->name = "t"; x->ch[0].assign(100, .1f); REQUIRE(f.size() == 1); s.edit("Audio", Samples | Playlist, [&](tk::Project& q) { addAudioClip(q, tk::ops::addSample(q, x), 0); }); } };
+    Rig r; auto& s = r.s; const auto music = fresh("Zug"); wav(music.getChildFile("ton.wav"), 330, 1);
+    juce::Component top; Browser b(s, fresh("f.xml")); Target target(s); top.setSize(600, 700); top.addAndMakeVisible(b); b.setBounds(0, 0, 236, 700); top.addAndMakeVisible(target); target.setBounds(240, 0, 360, 700); top.setVisible(true);
+    b.addFolder(music); const auto path = music.getChildFile("ton.wav").getFullPathName();
+    s.edit("Titel", Whole, [](tk::Project& p) { p.title = "X"; }); s.undo(); const auto before = s.project();
+    const auto v = b.dragPayload("f:" + path); CHECK(dnd::is(v, "file")); CHECK(dnd::id(v) == path); CHECK(s.project() == before);
+    b.fileDragAt(path, top, { 400, 100 }, false); b.fileDragAt(path, top, { 100, 100 }, false); CHECK(target.entered == 1); CHECK(target.left == 1);
+    b.fileDragAt(path, top, { 100, 600 }, true); CHECK(s.project() == before); CHECK(s.redoLabel() == "Titel");                // dropped nowhere
+    b.fileDragAt(path, top, { 400, 100 }, false); b.fileDragAt(path, top, { 400, 100 }, true); CHECK(s.p().samples.size() == 1); s.undo(); CHECK(s.project() == before);
 }

@@ -53,8 +53,8 @@ TEST_CASE("playlist: draw, move, resize, clone, delete, undo") {
     e.d.drag(e.at(bar * 5, 1.5), e.at(bar * 7, 1.5)); REQUIRE(e.n() == 2); CHECK(e.clip(1).t == bar * 7); s.undo(); CHECK(e.n() == 1);                           // place and drag in one step
     e.d.drag(e.head(u), e.head(u) + P(bar * 2 * .25f, 46 * 2)); CHECK(e.get(u).t == bar * 3); CHECK(e.get(u).track == 2); CHECK(s.undoLabel() == "Clip verschieben"); s.undo(); CHECK(e.get(u).t == bar); s.redo();
     const auto before = s.project(); const auto label = s.undoLabel(); e.d.click(e.body(u)); CHECK(s.project() == before); CHECK(s.undoLabel() == label);                      // a click changes nothing
-    auto q = e.v.clipRect(u); e.d.drag({ q.getRight() - 2, q.getCentreY() + 6 }, { q.getRight() - 2 + bar * 2 * .25f, q.getCentreY() + 6 }); CHECK(e.get(u).d == bar * 3); CHECK(s.undoLabel() == juce::String::fromUTF8("Cliplänge ändern"));
-    q = e.v.clipRect(u); e.d.drag({ q.getX() + 2, q.getCentreY() + 6 }, { q.getX() + 2 + bar * .25f, q.getCentreY() + 6 }); CHECK(e.get(u).t == bar * 4); CHECK(e.get(u).off == 0); CHECK(e.get(u).d == bar * 2);
+    auto q = e.v.clipRect(u); e.d.drag({ q.getRight() - 2, q.getCentreY() + 6 }, { q.getRight() - 2 + (float)bar * 2 * .25f, q.getCentreY() + 6 }); CHECK(e.get(u).d == bar * 3); CHECK(s.undoLabel() == juce::String::fromUTF8("Cliplänge ändern"));
+    q = e.v.clipRect(u); e.d.drag({ q.getX() + 2, q.getCentreY() + 6 }, { q.getX() + 2 + (float)bar * .25f, q.getCentreY() + 6 }); CHECK(e.get(u).t == bar * 4); CHECK(e.get(u).off == 0); CHECK(e.get(u).d == bar * 2);
     e.d.drag(e.head(u), e.head(u) + P(bar * 4 * .25f, 0), kShift); CHECK(e.n() == 2); CHECK(e.get(u).t == bar * 4); CHECK(e.clip(1).t == bar * 8); s.undo(); CHECK(e.n() == 1);
     e.d.drag(e.head(u), e.head(u) + P(13, 0), kAlt); CHECK(e.get(u).t == doctest::Approx(bar * 4 + 52).epsilon(.001)); s.undo();
     e.d.click(e.body(u), kRight); CHECK(e.n() == 0); s.undo(); CHECK(e.n() == 1);
@@ -121,11 +121,11 @@ TEST_CASE("playlist: audio clips, fades, gain, stretch, crossfade, properties") 
     Ed e; auto& s = e.s; const double bar = 384; const auto smp = e.sample(16), smp2 = e.sample(16, "Zweiter");
     e.v.zy = 2; e.v.changed(~0u); const auto a = e.add(tk::PClip::Audio, -1, smp, 0, 0); CHECK(e.get(a).d == doctest::Approx(bar * 4).epsilon(.002));
     auto q = e.v.clipRect(a); const float top = q.getY() + 15 + 4;
-    e.d.drag({ q.getX() + 3, top }, { q.getX() + bar * .25f, top }); CHECK(e.get(a).fadeIn == doctest::Approx(bar)); CHECK(s.undoLabel() == "Einblenden"); s.undo(); CHECK(e.get(a).fadeIn == 0); s.redo();
+    e.d.drag({ q.getX() + 3, top }, { q.getX() + (float)bar * .25f, top }); CHECK(e.get(a).fadeIn == doctest::Approx(bar)); CHECK(s.undoLabel() == "Einblenden"); s.undo(); CHECK(e.get(a).fadeIn == 0); s.redo();
     e.d.drag({ q.getRight() - 3, top }, { q.getRight() - 96 * .25f, top }); CHECK(e.get(a).fadeOut == doctest::Approx(96));
     const float bt = q.getY() + 15, bh = q.getHeight() - 15, gy = bt + bh - .5f * bh;
     e.d.drag({ q.getCentreX(), gy }, { q.getCentreX(), gy + bh * .25f }); CHECK(e.get(a).gain == doctest::Approx(.25f).epsilon(.03)); CHECK(s.undoLabel() == "Clip-Pegel"); s.undo(); CHECK(e.get(a).gain == 1);
-    q = e.v.clipRect(a); e.d.drag({ q.getRight() - 2, q.getBottom() - 8 }, { q.getRight() - 2 + bar * 4 * .25f, q.getBottom() - 8 }, kShift); CHECK(e.get(a).stretch); CHECK(e.get(a).rate == doctest::Approx(.5f).epsilon(.01)); CHECK(e.get(a).d == doctest::Approx(bar * 8).epsilon(.01)); s.undo(); CHECK_FALSE(e.get(a).stretch);
+    q = e.v.clipRect(a); e.d.drag({ q.getRight() - 2, q.getBottom() - 8 }, { q.getRight() - 2 + (float)bar * 4 * .25f, q.getBottom() - 8 }, kShift); CHECK(e.get(a).stretch); CHECK(e.get(a).rate == doctest::Approx(.5f).epsilon(.01)); CHECK(e.get(a).d == doctest::Approx(bar * 8).epsilon(.01)); s.undo(); CHECK_FALSE(e.get(a).stretch);
     q = e.v.clipRect(a); e.d.drag({ q.getRight() - 2, q.getBottom() - 8 }, { q.getRight() + 300, q.getBottom() - 8 }); CHECK(e.get(a).d <= bar * 4 + 1);                           // not beyond the material
     // overlapping: ctrl while dragging makes the crossfade
     s.edit("x", Playlist, [&](tk::Project& p) { auto* c = ct::find(p, a); c->fadeIn = c->fadeOut = 0; }); const auto b = e.add(tk::PClip::Audio, -1, smp2, 0, bar * 6);

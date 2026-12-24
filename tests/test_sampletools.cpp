@@ -42,6 +42,11 @@ TEST_CASE("sampletools: tempo and downbeat of the built-in loops") {
     }
     CHECK(n == 8);
 }
+TEST_CASE("sampletools: tempo candidates show the other readings, matching picks the closest") {
+    const auto s = builtinSamples().get("bi/loop-house"); const auto c = st::tempoCandidates(*s); REQUIRE(!c.empty()); CHECK(c[0] == st::detectBpm(*s));
+    auto has = [&](double v) { for (double x : c) if (std::abs(x / v - 1) < .02) return true; return false; }; CHECK(has(64)); CHECK(has(256));
+    CHECK(st::matchingTempo(c, 126) == c[0]); CHECK(st::matchingTempo(c, 66) == doctest::Approx(64).epsilon(.02)); CHECK(st::matchingTempo({}, 120) == 0); CHECK(st::tempoCandidates(tone(100, .5)).empty());
+}
 TEST_CASE("sampletools: tempo, downbeat and key of rendered songs" * doctest::skip(!std::filesystem::exists(assetsDir() + "/../reference/demos/walzwerk.wav"))) {
     struct D { const char* name; double bpm; int root; bool minor; };   // morgenroete: A flat major and F minor share all notes, the chords sit on A flat
     for (const D d : { D { "betonhimmel", 142, 0, true }, D { "hinterhof", 78, 9, true }, D { "morgenroete", 174, 8, false }, D { "nachtfahrt", 118, 9, true }, D { "walzwerk", 134, 5, true } }) {

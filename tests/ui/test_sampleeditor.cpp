@@ -61,3 +61,18 @@ TEST_CASE("sample editor: long songs, sizes and paint time" * doctest::skip(!std
     paint(); auto t = std::chrono::steady_clock::now(); for (int i = 0; i < 20; i++) paint(); const double cached = ms(t) / 20; t = std::chrono::steady_clock::now(); for (int i = 0; i < 10; i++) { e.setView(i * .5, i * .5 + 20); paint(); } const double zooming = ms(t) / 10;
     MESSAGE("editor full paint " << cached << " ms cached, " << zooming << " ms while scrolling"); CHECK(cached < 8);
 }
+TEST_CASE("sample editor: the grid without a known tempo does not block; undo brings tempo and first bar back") {
+    Rig r; auto& s = r.s; const auto id = s.importAudio(juce::File(str(tk::assetsDir())).getSiblingFile("reference/demos/walzwerk.wav")); SampleEditor e(s, id, 0);
+    const auto t0 = std::chrono::steady_clock::now(); e.slicesOnGrid(4); CHECK(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() < 100); CHECK(e.busy()); REQUIRE(waitFor([&] { return !e.busy(); })); CHECK(e.tempo() == doctest::Approx(134)); CHECK(e.slicePoints().size() > 60);
+    e.setFirstBar(.5); e.stretch(2, 0); REQUIRE(waitFor([&] { return !e.busy(); })); CHECK(e.tempo() == doctest::Approx(67)); CHECK(e.firstBar() == doctest::Approx(1)); e.undo(); CHECK(e.tempo() == doctest::Approx(134)); CHECK(e.firstBar() == doctest::Approx(.5)); e.redo(); CHECK(e.tempo() == doctest::Approx(67));
+}
+TEST_CASE("sample editor: selection into the playlist, stretch to seconds and from BPM to BPM") {
+    Rig r; auto& s = r.s; SampleEditor e(s, "bi/loop-house", 0); const double len = e.duration();
+    e.stretchToSeconds(5); CHECK(e.duration() == doctest::Approx(5).epsilon(.001)); e.undo(); e.stretchTempo(128, 64); CHECK(e.duration() == doctest::Approx(len * 2).epsilon(.001)); e.undo();
+    const auto clips = s.p().clips.size(); e.select(0, len / 2); e.selectionToPlaylist(); REQUIRE(s.p().clips.size() == clips + 1); CHECK(s.p().sample(s.p().clips.back().sample)->seconds() == doctest::Approx(len / 2).epsilon(.001)); s.undo(); CHECK(s.p().clips.size() == clips); CHECK(s.p().samples.empty());
+}
+TEST_CASE("sample editor: the other readings of the tempo are buttons") {
+    Rig r; auto& s = r.s; s.edit("t", Params, [](tk::Project& p) { p.tempo = 66; }); SampleEditor e(s, "bi/loop-funk", 0); e.setSize(860, 440); e.detectTempo(); REQUIRE(e.tempo() == doctest::Approx(105)); REQUIRE(e.tempoAlternatives().size() >= 2); CHECK(e.tempoAlternatives()[0] == doctest::Approx(52.5)); CHECK(e.tempoAlternatives()[1] == doctest::Approx(210));
+    juce::Button* half = nullptr; for (auto* c : e.getChildren()) if (auto* b = dynamic_cast<juce::Button*>(c)) if (b->isVisible() && b->getButtonText().startsWith("½"_u)) half = b; REQUIRE(half); CHECK(half->getToggleState());   // closest to the project's 66
+    Driver d(e); d.shot("editor-tempo"); half->onClick(); CHECK(e.tempo() == doctest::Approx(52.5)); CHECK(e.tempoAlternatives()[0] == doctest::Approx(105));
+}

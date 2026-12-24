@@ -61,7 +61,7 @@ std::unique_ptr<PianoRoll::Op> PianoRoll::opMove(const Pt& p, const Ids& ids, in
     o->abort = [this] { stopAudition(); };
     return o;
 }
-std::unique_ptr<PianoRoll::Op> PianoRoll::opSize(const Pt& p, const Ids& ids, int64_t grab, std::unique_ptr<Session::Gesture> g) {
+std::unique_ptr<PianoRoll::Op> PianoRoll::opSize(const Pt& p, const Ids& ids, int64_t grab, std::unique_ptr<Session::Gesture> g, bool fresh) {   // fresh: the gesture also added the note, so never cancel it
     auto base = std::make_shared<std::map<int64_t, double>>(); double a = 0; for (auto& n : notes()) if (ids.count(n.uid)) { (*base)[n.uid] = n.d; if (n.uid == grab) a = n.t; }
     if (!base->count(grab)) return nullptr;
     auto o = std::make_unique<Op>(); o->g = std::move(g); o->cursor = juce::MouseCursor::LeftRightResizeCursor; o->scrolls = true;
@@ -73,7 +73,7 @@ std::unique_ptr<PianoRoll::Op> PianoRoll::opSize(const Pt& p, const Ids& ids, in
         edit(*self->g, pid, cid, [base, sn, dd](std::vector<PNote>& l) { for (auto& n : l) { const auto b = base->find(n.uid); if (b == base->end()) continue; n.d = std::max(sn > 0 && b->second > sn ? std::min(sn, b->second) : 1.0, b->second + dd); if (dd != 0) n.step = false; } });
         v.len = d; s.hint("Länge "_u + str(nt::fmtLen(d)));
     };
-    o->end = [this, self, last](bool) { stopAudition(); if (*last && **last == 0 && self->g) self->g->cancel(); }; o->abort = [this] { stopAudition(); };
+    o->end = [this, self, last, fresh](bool) { stopAudition(); if (!fresh && *last && **last == 0 && self->g) self->g->cancel(); }; o->abort = [this] { stopAudition(); };
     return o;
 }
 std::unique_ptr<PianoRoll::Op> PianoRoll::opAdd(const Pt& p, bool resize) {
@@ -83,7 +83,7 @@ std::unique_ptr<PianoRoll::Op> PianoRoll::opAdd(const Pt& p, bool resize) {
     v.sel.clear(); lastAdded = ns[0].uid; lastAddedAt = juce::Time::getMillisecondCounter();
     g->add(Notes, inList(patternId(), channelId(), [&](std::vector<PNote>& l) { l.insert(l.end(), ns.begin(), ns.end()); }));
     s.hint(describe(ns[0])); Ids ids; for (auto& n : ns) ids.insert(n.uid);
-    Pt q = p; if (resize) { blip(keysOf(ns)); q.t = ns[0].t + ns[0].d; return opSize(q, ids, ns[0].uid, std::move(g)); }
+    Pt q = p; if (resize) { blip(keysOf(ns)); q.t = ns[0].t + ns[0].d; return opSize(q, ids, ns[0].uid, std::move(g), true); }
     return opMove(p, ids, ns[0].uid, std::move(g), true);
 }
 

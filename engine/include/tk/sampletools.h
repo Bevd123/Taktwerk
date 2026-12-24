@@ -29,7 +29,7 @@ double detectBpm(const Sample&, double lo = 70, double hi = 180);
 /** possible tempos, most likely first (the first one is detectBpm). Half and double of it are always among them: what counts as the beat
  *  is often a matter of taste. Empty if nothing rhythmic was found */
 std::vector<double> tempoCandidates(const Sample&, double lo = 70, double hi = 180);
-/** the candidate closest to the project tempo, for matching; 0 if there is none */
+/** the most likely tempo, or its half or double from the list if that is closer to the project tempo (for matching); 0 if the list is empty */
 double matchingTempo(const std::vector<double>& candidates, double projectTempo);
 struct Key { int root = -1; /* 0 = C .. 11 = B, -1 = none found */ bool minor = false; float confidence = 0; /* 0..1 */ };
 Key detectKey(const Sample&);

@@ -82,8 +82,8 @@ TEST_CASE("ctrl-e: beat in the rack, melody with every tool, undo, save, reload,
     CHECK(s.p().patterns[0].notes[0].size() == 4);
     CHECK(oneStep(s, "rack paint drag", [&] { rk.d->drag(rk.step(0, 1), rk.step(0, 3)); })); CHECK(s.p().patterns[0].notes[0].size() == 7);
     CHECK(oneStep(s, "rack right drag delete", [&] { rk.d->drag(rk.step(0, 1), rk.step(0, 3), kRight); })); CHECK(s.p().patterns[0].notes[0].size() == 4);
-    { const auto before = s.project(); rk.d->click(rk.step(0, 2), kRight); if (before != s.project()) MESSAGE("DEFECT phantom undo: right click on an empty step creates entry '" << s.undoLabel().toStdString() << "'"); s.undo(); if (before != s.project()) s.undo(), s.redo(); }
-    { rk.d->click(rk.step(0, 5)); s.undo(); const auto redoBefore = s.redoLabel(); rk.d->click(rk.step(0, 2), kRight); if (s.redoLabel() != redoBefore) MESSAGE("DEFECT right click on empty step destroys redo: was '" << redoBefore.toStdString() << "' now '" << s.redoLabel().toStdString() << "'"); }
+    { const auto before = s.project(); rk.d->click(rk.step(0, 2), kRight); if (before != s.project()) MESSAGE("DEFECT phantom undo: right click on an empty step creates entry '" << s.undoLabel().toStdString() << "'"); CHECK(before == s.project()); }
+    { rk.d->click(rk.step(0, 5)); s.undo(); const auto redoBefore = s.redoLabel(); rk.d->click(rk.step(0, 2), kRight); CHECK(s.redoLabel() == redoBefore); if (s.redoLabel() != redoBefore) MESSAGE("DEFECT right click on empty step destroys redo: was '" << redoBefore.toStdString() << "' now '" << s.redoLabel().toStdString() << "'"); }
     CHECK(s.p().patterns[0].notes[0].size() == 4);
     auto beat = render(s); MESSAGE("beat: peak " << peak(beat, 0, 2) << " onsets " << onsets(beat, peak(beat, 0, 2) * .3f));
     CHECK(onsets(beat, peak(beat, 0, 2) * .3f) == 4);
