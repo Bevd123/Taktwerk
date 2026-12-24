@@ -1,0 +1,30 @@
+name: Build
+on: [push, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - run: cmake -S . -B build -DTK_APP=ON
+      - run: cmake --build build --config Release --parallel --target Taktwerk
+      # the app is uploaded even if a test fails, so that it can be tried out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Taktwerk-Windows
+          path: build/app/Taktwerk_artefacts/Release
+          if-no-files-found: error
+      - run: cmake --build build --config Release --parallel
+      - run: build\Release\tk-tests.exe
+      - run: build\app\Release\tk-ui-tests.exe
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y ninja-build xvfb libasound2-dev libfreetype-dev libfontconfig1-dev libgl1-mesa-dev libx11-dev libxcomposite-dev libxcursor-dev libxext-dev libxinerama-dev libxrandr-dev libxrender-dev libxtst6
+      - run: cmake -S . -B build -G Ninja -DTK_APP=ON && ninja -C build
+      - run: build/tk-tests
+      - run: xvfb-run -a -s "-screen 0 1920x1200x24" build/app/tk-ui-tests

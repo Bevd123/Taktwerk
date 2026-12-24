@@ -1,0 +1,4 @@
+build/
+reference/
+libs/JUCE/
+*.tar.gz

@@ -1,0 +1,18 @@
+# inst|fx  id  preset  reason (verified cause, approved by a team lead only)
+fx distortion 6 Web mixes the undelayed dry path against its 4x WaveShaper wet path (192 frames late), a comb filter; native aligns dry and wet. Verified 2026-12-24: delaying the native wet by 192 frames matches the reference exactly (RMS 0.0, spectrum 0.0, also presets 5 8 9 10).
+inst supersaw 4 Web loses the filter envelope (attack shorter than a 128-frame k-rate block). Verified 2026-12-24 (ctrl-a): native with fEnv=0 matches the reference (spectrum 0.1).
+inst triosc 4 Web loses the filter envelope (short attack, k-rate). Verified 2026-12-24 (ctrl-a): native with fEnv=0 matches the reference (spectrum 0.2).
+inst fm 11 Web renders a simultaneous chord in legato mode as silence. Verified 2026-12-24 (ctrl-a): the reference chord is digital silence; with mono=0 web and native match (RMS 0.0, envelope 1.4).
+inst fm 15 Web oscillators starting inside a 128-frame block run its rest at 440 Hz. Verified 2026-12-24 (ctrl-a): with note starts on block boundaries web and native match (spectrum 0.1).
+inst granular 0 Web is silent during an attack as long as the note (a = .5 s). Verified 2026-12-24 (ctrl-a): web and native with a = .49 match (spectrum 0.0).
+inst granular 1 Same cause as granular 0, verified the same way (spectrum 0.1).
+inst granular 3 Same cause as granular 0, verified the same way (spectrum 0.1).
+inst granular 6 Same cause as granular 0, verified the same way (spectrum 0.0).
+inst drumsynth 5 Chrome WaveShaper oversampling delays by about 128 frames, tk::Oversampler by 15. Verified 2026-12-24 (ctrl-a): native shifted 128 frames gives envelope 0.1.
+inst drumsynth 6 Same pure time shift as drumsynth 5 (envelope 0.1).
+inst drumsynth 9 Same pure time shift as drumsynth 5 (envelope 0.1).
+inst sampler 13 Web loses the filter envelope (short attack, k-rate). Verified 2026-12-24 (ctrl-b): native with fEnv=0 matches the reference (spectrum 0.1, without it 2.7).
+inst drumpad 3 Chrome WaveShaper oversampling delays by about 128 frames, tk::Oversampler by 15. Verified 2026-12-24 (ctrl-b): native shifted 112 frames gives envelope 0.1 (unshifted 5.6).
+inst drumpad 6 Same pure time shift as drumpad 3, verified the same way (envelope 0.0).
+inst drumpad 8 Same pure time shift as drumpad 3, verified the same way (envelope 0.0).
+inst slicer 4 Same pure time shift as drumpad 3, verified the same way (envelope 0.0).
