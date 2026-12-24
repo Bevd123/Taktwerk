@@ -32,6 +32,9 @@ void* alignedAlloc(std::size_t a, std::size_t n) { a = std::max(a, alignof(std::
 #include <windows.h>
 #include <dbghelp.h>
 #pragma comment(lib, "dbghelp")
+#undef near
+#undef far
+#undef small
 namespace {
 void* where[8][24]; std::size_t sizes[8]; std::atomic<int> seen { 0 };
 void note(std::size_t n) { const int i = seen++; if (i < 8) { sizes[i] = n; CaptureStackBackTrace(1, 24, where[i], nullptr); } }
