@@ -1,43 +1,13 @@
-name: Build
-on: [push, workflow_dispatch]
+name: Diagnose
+on: push
 permissions:
   contents: read
 jobs:
   windows:
     runs-on: windows-latest
-    timeout-minutes: 90
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
-      - run: cmake -S . -B build -DTK_APP=ON
-      - run: cmake --build build --config Release --parallel --target Taktwerk
-      # the app is uploaded even if a test fails, so that it can be tried out
-      - uses: actions/upload-artifact@v4
-        with:
-          name: Taktwerk-Windows
-          path: build/app/Taktwerk_artefacts/Release
-          if-no-files-found: error
-      - name: Start the app and take a picture
-        shell: pwsh
-        run: |
-          $dir = "build/app/Taktwerk_artefacts/Release"; Get-ChildItem $dir | Format-Table Name, Length
-          $p = Start-Process "$dir/Taktwerk.exe" -PassThru; Start-Sleep 15; $p.Refresh()
-          if ($p.HasExited) { throw "Taktwerk ended with code $($p.ExitCode)" }
-          "runs, window title: $($p.MainWindowTitle), responding: $($p.Responding), MB: $([int]($p.WorkingSet64 / 1MB))"
-          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
-          $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds; $i = New-Object System.Drawing.Bitmap $b.Width, $b.Height
-          [System.Drawing.Graphics]::FromImage($i).CopyFromScreen(0, 0, 0, 0, $i.Size); $i.Save("$pwd/screen.jpg", [System.Drawing.Imaging.ImageFormat]::Jpeg)
-          "SCREEN:" + [Convert]::ToBase64String([IO.File]::ReadAllBytes("$pwd/screen.jpg"))
-          $null = $p.CloseMainWindow(); if (-not $p.WaitForExit(10000)) { $p.Kill(); throw "Taktwerk did not close" }
-          "closed with code $($p.ExitCode)"
-      - run: cmake --build build --config Release --parallel
+      - run: cmake -S . -B build -DCMAKE_CXX_FLAGS="/Zi /EHsc" -DCMAKE_EXE_LINKER_FLAGS="/DEBUG"
+      - run: cmake --build build --config Release --parallel --target tk-tests
       - run: build\Release\tk-tests.exe
-      - run: build\app\Release\tk-ui-tests.exe
-  linux:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install -y ninja-build xvfb libasound2-dev libfreetype-dev libfontconfig1-dev libgl1-mesa-dev libx11-dev libxcomposite-dev libxcursor-dev libxext-dev libxi-dev libxinerama-dev libxrandr-dev libxrender-dev libxtst6
-      - run: cmake -S . -B build -G Ninja -DTK_APP=ON && ninja -C build
-      - run: build/tk-tests
-      - run: xvfb-run -a -s "-screen 0 1920x1200x24" build/app/tk-ui-tests

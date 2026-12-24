@@ -26,13 +26,26 @@ void* alignedAlloc(std::size_t a, std::size_t n) { return _aligned_malloc(n, a);
 #else
 void* alignedAlloc(std::size_t a, std::size_t n) { a = std::max(a, alignof(std::max_align_t)); return std::aligned_alloc(a, (n + a - 1) / a * a); } void alignedFree(void* p) { std::free(p); }
 #endif
-void* count(std::size_t n, std::size_t align) { if (armed.load(std::memory_order_relaxed)) allocations++; void* p = align ? alignedAlloc(align, n ? n : 1) : std::malloc(n ? n : 1); if (!p) throw std::bad_alloc(); return p; }
+#ifdef _MSC_VER
+}
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <dbghelp.h>
+#pragma comment(lib, "dbghelp")
+namespace {
+void* where[8][24]; std::size_t sizes[8]; std::atomic<int> seen { 0 };
+void note(std::size_t n) { const int i = seen++; if (i < 8) { sizes[i] = n; CaptureStackBackTrace(1, 24, where[i], nullptr); } }
+void showAllocations() { SymInitialize(GetCurrentProcess(), nullptr, TRUE); SymSetOptions(SYMOPT_LOAD_LINES | SYMOPT_UNDNAME); for (int i = 0; i < std::min(8, (int)seen); i++) { std::printf("DIAG alloc %d size %d\n", i, (int)sizes[i]); for (void* p : where[i]) if (p) { alignas(SYMBOL_INFO) char b[sizeof(SYMBOL_INFO) + 600]; auto* s = (SYMBOL_INFO*)b; s->SizeOfStruct = sizeof(SYMBOL_INFO); s->MaxNameLen = 500; DWORD64 d = 0; IMAGEHLP_LINE64 l {}; l.SizeOfStruct = sizeof l; DWORD q = 0; const bool ok = SymFromAddr(GetCurrentProcess(), (DWORD64)p, &d, s), li = SymGetLineFromAddr64(GetCurrentProcess(), (DWORD64)p, &q, &l); std::printf("DIAG    %.150s : %d\n", ok ? s->Name : "?", li ? (int)l.LineNumber : 0); } } }
+#else
+void note(std::size_t) {} void showAllocations() {}
+#endif
+void* count(std::size_t n, std::size_t align) { if (armed.load(std::memory_order_relaxed)) { allocations++; note(n); } void* p = align ? alignedAlloc(align, n ? n : 1) : std::malloc(n ? n : 1); if (!p) throw std::bad_alloc(); return p; }
 }
 void* operator new(std::size_t n) { return count(n, 0); }
 void* operator new[](std::size_t n) { return count(n, 0); }
 void* operator new(std::size_t n, std::align_val_t a) { return count(n, (std::size_t)a); }
 void* operator new[](std::size_t n, std::align_val_t a) { return count(n, (std::size_t)a); }
-void* operator new(std::size_t n, const std::nothrow_t&) noexcept { if (armed.load(std::memory_order_relaxed)) allocations++; return std::malloc(n ? n : 1); }
+void* operator new(std::size_t n, const std::nothrow_t&) noexcept { if (armed.load(std::memory_order_relaxed)) { allocations++; note(n); } return std::malloc(n ? n : 1); }
 void* operator new[](std::size_t n, const std::nothrow_t& t) noexcept { return operator new(n, t); }
 void operator delete(void* p, const std::nothrow_t&) noexcept { std::free(p); }
 void operator delete[](void* p, const std::nothrow_t&) noexcept { std::free(p); }
@@ -280,7 +293,7 @@ TEST_CASE("engine and mixer: process() does not allocate") {
             armed = true; e.process(l.data(), r.data(), 512); armed = false;
             for (float x : l) top = std::max(top, std::abs(x));
         }
-        CHECK(allocations == 0); CHECK(top > .05f); CHECK(std::isfinite(top));
+        showAllocations(); CHECK(allocations.load() == 0); CHECK(top > .05f); CHECK(std::isfinite(top));
     }
 }
 
@@ -608,6 +621,7 @@ TEST_CASE("audio clips: equal power and linear fade shapes") {
     PClip b = a; b.sample = "b"; b.fadeOut = 0; b.fadeIn = 384; b.track = 1; p.clips = { a, b };
     auto level = [](const Audio& x, size_t from, size_t n) { double s = 0; for (size_t i = from; i < from + n; i++) s += (double)x.l[i] * x.l[i]; return 10 * std::log10(s / (double)n); };
     const Audio x = song1(p); Project alone = p; alone.clips = { a }; alone.clips[0].fadeOut = 0; const double full = level(song1(alone), 1000, 80000);
+    { auto one = [&](int i, int shape) { Project q = p; q.clips = { p.clips[(size_t)i] }; q.clips[0].fadeShape = shape; const Audio z = song1(q); std::printf("DIAG clip %d shape %d full %.2f:", i, shape, full); for (size_t at = 1000; at + 8000 < 88000; at += 8000) std::printf(" %.2f", level(z, at, 8000)); std::printf("\nDIAG   first"); for (size_t k = 0; k < 88000; k += 9777) std::printf(" %g", z.l[k]); std::printf("\n"); }; one(0, 0); one(0, 1); one(1, 0); one(1, 1); for (int i = 0; i < 6; i++) std::printf("DIAG noise %g %g\n", p.samples["a"]->ch[0][(size_t)i * 1000], p.samples["b"]->ch[0][(size_t)i * 1000]); std::fflush(stdout); }
     for (size_t at = 1000; at + 8000 < 88000; at += 8000) CHECK(std::abs(level(x, at, 8000) - full) < .3);
     p.clips[0].fadeShape = p.clips[1].fadeShape = 0; CHECK(level(song1(p), 40000, 8000) - full < -2.5);      // linear dips by 3 dB
     p.clips[0].sample = p.clips[1].sample = "dc";
