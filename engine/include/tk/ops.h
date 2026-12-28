@@ -13,6 +13,10 @@ std::string format(const ParamDef&, float value);                               
 std::string freshId(const char* prefix);
 int addChannel(Project&, const std::string& type, int at = -1); void removeChannel(Project&, int); void moveChannel(Project&, int from, int to); int cloneChannel(Project&, int);
 void applyPreset(PChannel&, const ModuleDef&, const Preset&); void applyPreset(PFx&, const ModuleDef&, const Preset&);   // keeps the sidechain source
+/** gives a channel or effect slot another module (built-in or external): type, data, parameters. Name, mix and switches stay */
+void setModule(PChannel&, const std::string& type); void setModule(PFx&, const std::string& type);
+/** after plug-ins were installed or rescanned: looks up external modules again, values are kept by id */
+void relinkExternal(Project&);
 int addPattern(Project&, const std::string& name); void removePattern(Project&, int) /* its clips too */; int clonePattern(Project&, int);
 int addAuto(Project&, const std::string& path, double len); void removeAuto(Project&, int);                      // starts as a flat line at the current value
 int addInsert(Project&); PFx newFx(const std::string& type);

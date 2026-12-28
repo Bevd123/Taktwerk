@@ -2,6 +2,7 @@
 #include "tk/archive.h"
 #include "tk/dsp.h"
 #include "tk/model.h"
+#include "external_host.h"
 #include "json.hpp"
 #include "tk/ops.h"
 #include <algorithm>
@@ -55,6 +56,12 @@ std::vector<float> params(const ModuleDef* d, const json& o) {
     for (const auto& [id, val] : obj(o, "params").items())
         if (const int i = d->index(id); i >= 0 && (val.is_number() || val.is_boolean())) out[(size_t)i] = numf(obj(o, "params"), id.c_str(), out[(size_t)i]);
     return out;
+}
+/** params and definition of an external module: values are stored by id, whatever the installed version lists */
+void external(const std::string& type, const std::string& data, const json& o, std::vector<float>& out, PExt& e) {
+    std::vector<std::pair<std::string, float>> stored;
+    for (const auto& [id, val] : obj(o, "params").items()) if (val.is_number() || val.is_boolean()) stored.push_back({ id, numf(obj(o, "params"), id.c_str(), 0) });
+    ext::describe(type, data, stored, out, e);
 }
 const ModuleDef* module(const std::unordered_map<std::string, ModuleDef>& m, const std::string& id) {
     const auto i = m.find(id);
@@ -157,7 +164,8 @@ void readChannels(const json& j, Project& P) {
         o.mute = flag(c, "mute"); o.solo = flag(c, "solo"); o.insert = numi(c, "insert", 0, 0, 1000); o.cut = numi(c, "cut", 0, 0, 1000);
         o.arpMode = numi(c, "arpMode", 0, 0, 5); o.arpRate = numi(c, "arpRate", 3, 0, 5); o.arpOct = numi(c, "arpOct", 1, 1, 4); o.arpGate = numf(c, "arpGate", .8, .01, 1);
         o.echoN = numi(c, "echoN", 0, 0, 8); o.echoTime = numf(c, "echoTime", 36, 1, 1e5); o.echoFb = numf(c, "echoFb", .55, 0, 1); o.echoPitch = numi(c, "echoPitch", 0, -48, 48);
-        o.params = params(module(defs.instruments, o.type), c); o.color = str(c, "color");
+        if (isExternal(o.type)) external(o.type, o.data, c, o.params, o.ext); else o.params = params(module(defs.instruments, o.type), c);
+        o.color = str(c, "color");
         P.channels.push_back(std::move(o));
     }
 }
@@ -211,7 +219,7 @@ void readAutos(const json& j, Project& P) {
         object(a, "Eine Automation");
         limit(total += arr(a, "points").size(), kMaxPoints, "Automationspunkte");
         PAuto o { str(a, "id"), str(a, "name"), str(a, "target"), {}, num(a, "len", P.barTicks(), 0, 1e7), {}, str(a, "color") };
-        o.pts = readPoints(arr(a, "points"));
+        o.pts = readPoints(arr(a, "points")); o.fine = flag(a, "fine");
         std::stable_sort(o.pts.begin(), o.pts.end(), [](const PAutoPoint& x, const PAutoPoint& y) { return x.t < y.t; });
         P.autos.push_back(std::move(o));
     }
@@ -273,6 +281,7 @@ void readInserts(const json& j, Project& P) {
             const json& f = object(fx[s], "Ein Effekt");
             const std::string type = str(f, "type");
             o.fx[s] = { str(f, "id", "f" + std::to_string(i) + "-" + std::to_string(s)), type, dataText(f), flag(f, "on", true), numf(f, "mix", 1, 0, 1), params(module(defs.effects, type), f) };
+            if (isExternal(type)) external(type, o.fx[s].data, f, o.fx[s].params, o.fx[s].ext);
         }
         if (m.find("sends") == m.end()) { if (i) o.sends[0] = .8f; }
         else for (const auto& [k, val] : obj(m, "sends").items())
@@ -356,7 +365,7 @@ ParamAddr Project::resolve(std::string_view path) const {
         while (ch < channels.size() && channels[ch].id != a[1]) ch++;
         if (ch == channels.size()) return r;
         if (a[2] == "p") {
-            const auto* d = a.size() > 3 ? module(Defs::get().instruments, channels[ch].type) : nullptr;
+            const auto* d = a.size() > 3 ? moduleDef(channels[ch]) : nullptr;
             const int i = d ? d->index(a[3]) : -1;
             return i < 0 ? r : found(ParamAddr::ChParam, (int)ch, 0, i, d->params[(size_t)i]);
         }
@@ -380,7 +389,7 @@ ParamAddr Project::resolve(std::string_view path) const {
             if (fx[s].type.empty() || fx[s].id != a[3]) continue;
             if (a[4] == "~mix") return found(ParamAddr::FxMix, m, (int)s, 0, range("~mix", "Mix", 0, 1, 1, 0, "%"));
             if (a[4] == "~on") return found(ParamAddr::FxOn, m, (int)s, 0, range("~on", "An", 0, 1, 1, 0, "%"));
-            const auto* d = module(Defs::get().effects, fx[s].type);
+            const auto* d = moduleDef(fx[s]);
             const int i = d ? d->index(a[4]) : -1;
             return i < 0 ? r : found(ParamAddr::FxParam, m, (int)s, i, d->params[(size_t)i]);
         }

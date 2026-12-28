@@ -1,4 +1,5 @@
 #include <map>
+#include "vst/Ui.h"
 #include "Session.h"
 #include "tk/archive.h"
 #include "tk/stems.h"
@@ -16,22 +17,23 @@ void Session::set(tk::ProjectPtr n, uint32_t w) { cur = std::move(n); fixState()
 void Session::flush() { if (!stale || !eng) return; stale = false; flushed = juce::Time::getMillisecondCounter(); try { eng->setProject(cur); sentMode = -1; syncMode(); } catch (const std::exception& e) { toast(str(e.what())); } }
 void Session::syncMode() { if (!eng || stale) return; const int pat = std::max(0, curPattern()), m = ui.song ? 0 : pat + 1; if (m == sentMode) return; sentMode = m; eng->setMode(ui.song ? tk::Sequencer::Song : tk::Sequencer::Pattern, pat); }
 void Session::timerCallback() { flush(); }
-void Session::edit(const juce::String& label, uint32_t what, const std::function<void(tk::Project&)>& f) { if (active) active->commit(); auto n = std::make_shared<tk::Project>(*cur); f(*n); if (*n == *cur) return; undos.emplace_back(label, cur); if (undos.size() > 300) undos.erase(undos.begin()); redos.clear(); set(n, what); }
+void Session::edit(const juce::String& label, uint32_t what, const std::function<void(tk::Project&)>& f) { if (active) active->commit(); auto n = std::make_shared<tk::Project>(*cur); f(*n); if (*n == *cur) return; undos.emplace_back(label, clean(cur)); if (undos.size() > 300) undos.erase(undos.begin()); redos.clear(); set(n, what); }
 Session::Gesture::Gesture(Session& x, juce::String l) : s(x), label(std::move(l)) { if (s.active) s.active->commit(); begin = s.cur; s.active = this; }
 std::unique_ptr<Session::Gesture> Session::gesture(const juce::String& l) { return std::unique_ptr<Gesture>(new Gesture(*this, l)); }
 void Session::Gesture::fromStart(uint32_t w, const std::function<void(tk::Project&)>& f) { if (over) return; auto n = std::make_shared<tk::Project>(*begin); f(*n); touched |= w; s.set(n, w); }
 void Session::Gesture::add(uint32_t w, const std::function<void(tk::Project&)>& f) { if (over) return; auto n = std::make_shared<tk::Project>(*s.cur); f(*n); touched |= w; s.set(n, w); }
 void Session::Gesture::cancel() { if (over) return; over = true; if (s.active == this) s.active = nullptr; if (s.cur != begin) s.set(begin, touched | Whole); }
 Session::Gesture::~Gesture() { commit(); }
-void Session::Gesture::commit() { if (s.active == this) s.active = nullptr; if (over) return; over = true; if (s.cur == begin) return; if (*s.cur == *begin) return s.set(begin, touched);   // dragged away and back: no undo step, redo stays
-    s.undos.emplace_back(label, begin); if (s.undos.size() > 300) s.undos.erase(s.undos.begin()); s.redos.clear(); s.notify(State); }
+void Session::Gesture::commit() { if (s.active == this) s.active = nullptr; if (over) return; over = true; if (silent || s.cur == begin) return; if (*s.cur == *begin) return s.set(begin, touched);   // dragged away and back: no undo step, redo stays
+    s.undos.emplace_back(label, s.clean(begin)); if (s.undos.size() > 300) s.undos.erase(s.undos.begin()); s.redos.clear(); s.notify(State); }
 void Session::amend(uint32_t w, const std::function<void(tk::Project&)>& f) {
     std::map<tk::ProjectPtr, tk::ProjectPtr> done;   // states appear several times: keep them the same object
     auto fix = [&](tk::ProjectPtr& p) { auto& q = done[p]; if (!q) { auto n = std::make_shared<tk::Project>(*p); f(*n); q = *n == *p ? p : tk::ProjectPtr(n); } p = q; };
     for (auto& u : undos) fix(u.second); for (auto& u : redos) fix(u.second); if (active) fix(active->begin); auto n = cur; fix(n); if (n != cur) set(n, w);
 }
-void Session::undo() { if (active) return active->cancel(); if (undos.empty()) return; auto u = undos.back(); undos.pop_back(); redos.emplace_back(u.first, cur); set(u.second, Whole); }
-void Session::redo() { if (active || redos.empty()) return; auto u = redos.back(); redos.pop_back(); undos.emplace_back(u.first, cur); set(u.second, Whole); }
+void Session::quiet(uint32_t w, const std::function<void(tk::Project&)>& f) { auto n = std::make_shared<tk::Project>(*cur); f(*n); if (*n == *cur) return; redos.clear(); set(n, w); }
+void Session::undo() { if (locked) return toast("Während der Aufnahme nicht möglich."_u); if (active) return active->cancel(); if (undos.empty()) return; auto u = undos.back(); undos.pop_back(); redos.emplace_back(u.first, cur); set(u.second, Whole); }
+void Session::redo() { if (locked || active || redos.empty()) return; auto u = redos.back(); redos.pop_back(); undos.emplace_back(u.first, cur); set(u.second, Whole); }
 juce::String Session::undoLabel() const { return undos.empty() ? juce::String() : undos.back().first; } juce::String Session::redoLabel() const { return redos.empty() ? juce::String() : redos.back().first; }
 void Session::fixState() {
     auto& q = *cur; if (channel(ui.channel) < 0) ui.channel = q.channels.empty() ? "" : q.channels[0].id; if (pattern(ui.pattern) < 0) ui.pattern = q.patterns.empty() ? "" : q.patterns[0].id; if (ui.insert >= (int)q.inserts.size()) ui.insert = 0;
@@ -46,7 +48,7 @@ bool Session::openFile(const juce::File& f) {
         const auto text = "Die Datei „"_u + f.getFileName() + "“ ist beschädigt. Alles Lesbare wurde geöffnet, das hier fehlt:\n\n"_u + l.joinIntoString("\n") + "\n\nBeim Speichern wählst du einen neuen Namen, die beschädigte Datei bleibt unverändert."_u; if (warn) warn("Projekt teilweise gerettet"_u, text); else toast(text); return true;
     } catch (const std::exception& e) { toast(str(e.what())); return false; }
 }
-bool Session::saveFile(const juce::File& f) { try { const auto p = settled(); p->saveFile(utf8(f.getFullPathName())); saved = p; path = f; notify(State); return true; } catch (const std::exception& e) { toast(str(e.what())); return false; } }
+bool Session::saveFile(const juce::File& f) { try { ui::vst::syncState(*this); const auto p = settled(); p->saveFile(utf8(f.getFullPathName())); saved = p; path = f; notify(State); return true; } catch (const std::exception& e) { toast(str(e.what())); return false; } }
 namespace {
 tk::Audio readAll(std::unique_ptr<juce::AudioFormatReader> r, const juce::String& name) {
     if (!r || r->lengthInSamples <= 0) throw std::runtime_error(utf8("Dieses Audioformat kann hier nicht gelesen werden: "_u + name)); if (r->lengthInSamples > 48000LL * 3600) throw std::runtime_error(utf8("Die Datei ist länger als eine Stunde: "_u + name));
@@ -87,16 +89,21 @@ std::shared_ptr<const Peaks> Session::peaks(const std::string& id) {
 }
 float Session::value(const std::string& x) const { return tk::ops::value(*cur, cur->resolve(x)); }
 float Session::shown(const std::string& x) const {
-    if (playing() && ui.song) { const double t = tick(); const tk::PClip* best = nullptr; for (auto& c : cur->clips) if (c.type == tk::PClip::Auto && !c.mute && c.ref >= 0 && cur->autos[(size_t)c.ref].target == x && c.t <= t && (!best || c.t > best->t)) best = &c; if (best) { const auto& a = cur->autos[(size_t)best->ref]; return a.addr.def.denorm(a.value(std::min(t, best->t + best->d) - best->t + best->off)); } } return value(x);
+    if (!ridden.count(x) && playing() && ui.song) { const double t = tick(); const tk::PClip* best = nullptr; for (auto& c : cur->clips) if (c.type == tk::PClip::Auto && !c.mute && c.ref >= 0 && cur->autos[(size_t)c.ref].target == x && c.t <= t && (!best || c.t > best->t)) best = &c; if (best) { const auto& a = cur->autos[(size_t)best->ref]; return a.addr.def.denorm(a.value(std::min(t, best->t + best->d) - best->t + best->off)); } } return value(x);
 }
-void Session::setValue(const std::string& x, float v, Gesture* g) { const auto a = cur->resolve(x); if (a.kind == tk::ParamAddr::None) return; if (eng) eng->setParam(a, a.def.options.empty() ? juce::jlimit(a.def.min, a.def.max, v) : v); auto f = [&](tk::Project& q) { tk::ops::setValue(q, a, v); }; g ? g->add(Params, f) : edit(str(tk::ops::displayName(*cur, a)), Params, f); }
+void Session::setValue(const std::string& x, float v, Gesture* g) { const auto a = cur->resolve(x); if (a.kind == tk::ParamAddr::None) return; if (eng) eng->setParam(a, a.def.options.empty() ? juce::jlimit(a.def.min, a.def.max, v) : v); if (ride && ride(x, v)) { if (g) g->silent = true; return; } auto f = [&](tk::Project& q) { tk::ops::setValue(q, a, v); }; g ? g->add(Params, f) : edit(str(tk::ops::displayName(*cur, a)), Params, f); }
 template <class T> static int find(const std::vector<T>& v, const std::string& id) { for (size_t i = 0; i < v.size(); i++) if (v[i].id == id) return (int)i; return -1; }
 int Session::channel(const std::string& i) const { return find(cur->channels, i); } int Session::pattern(const std::string& i) const { return find(cur->patterns, i); } int Session::autom(const std::string& i) const { return find(cur->autos, i); } int Session::curChannel() const { return channel(ui.channel); } int Session::curPattern() const { return pattern(ui.pattern); }
 const tk::PClip* Session::clip(int64_t u) const { for (auto& c : cur->clips) if (c.uid == u) return &c; return nullptr; }
-const tk::ModuleDef* Session::instrument(const std::string& t) const { auto& m = tk::Defs::get().instruments; auto i = m.find(t); return i == m.end() ? nullptr : &i->second; } const tk::ModuleDef* Session::effect(const std::string& t) const { auto& m = tk::Defs::get().effects; auto i = m.find(t); return i == m.end() ? nullptr : &i->second; }
-void Session::setEngine(std::unique_ptr<tk::Engine> e) { eng = std::move(e); sentMode = -1; held.clear(); if (eng) { eng->setLoop(ui.loop); stale = true; flush(); } notify(Transport); }
+const tk::ModuleDef* Session::instrument(const std::string& t) const { if (tk::isExternal(t)) return ui::vst::lookup(const_cast<Session&>(*this), t); auto& m = tk::Defs::get().instruments; auto i = m.find(t); return i == m.end() ? nullptr : &i->second; } const tk::ModuleDef* Session::effect(const std::string& t) const { if (tk::isExternal(t)) return ui::vst::lookup(const_cast<Session&>(*this), t); auto& m = tk::Defs::get().effects; auto i = m.find(t); return i == m.end() ? nullptr : &i->second; }
+void Session::setEngine(std::unique_ptr<tk::Engine> e) { if (eng) ui::vst::syncState(*this); eng = std::move(e); sentMode = -1; held.clear(); if (eng) { eng->setLoop(ui.loop); stale = true; flush(); } notify(Transport); }
 bool Session::playing() const { return eng && eng->playing(); } double Session::tick() const { return eng ? eng->tick() : 0; }
-void Session::play() { if (!eng) return toast("Kein Audiogerät gefunden."_u); flush(); syncMode(); eng->setLoop(ui.song ? ui.loop && cur->loopOn : true); eng->play(); notify(Transport); }
+void Session::prepareTransport() { if (!eng) return; flush(); syncMode(); eng->setLoop(ui.song ? ui.loop && cur->loopOn : true); }
+void Session::play() { if (!eng) return toast("Kein Audiogerät gefunden."_u); prepareTransport(); eng->play(); notify(Transport); }
+void Session::reportRender(const std::vector<std::string>& w) {
+    if (w.empty()) return; juce::StringArray l; for (auto& x : w) l.add(str(x)); const auto text = l.joinIntoString("\n");
+    if (warn) warn("Nicht alles ist zu hören"_u, text); else toast(text);
+}
 void Session::stop() { if (eng) eng->stop(); notify(Transport); } void Session::seek(double t) { if (eng) eng->seek(std::max(0.0, t)); notify(Transport); }
 void Session::setSong(bool s) { if (ui.song == s) return; const bool was = playing(); if (was) stop(); ui.song = s; stale = true; flush(); seek(0); if (was) play(); notify(State); }
 void Session::noteOn(const std::string& c, float k, float v) { const int i = channel(c); if (i < 0 || !eng) return; noteOff(c, k); const auto id = liveId++; held[{ c, (int)std::lround(k) }] = id; eng->noteOn(i, { id, k, v, 0, 0 }); }

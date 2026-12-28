@@ -1,4 +1,5 @@
 // Playlist view: construction, layout, geometry and updates. Drawing, mouse, commands and panels are in the other Playlist*.cpp files.
+#include "../Recorder.h"
 #include "views/PlaylistParts.h"
 #include <cmath>
 
@@ -124,6 +125,8 @@ void PlaylistView::frame(double tick, bool playing) {
     }
     if (playing && s.ui.song && s.ui.follow && !act) { const float x = X(tick); if (x > canvas->getWidth() - 30 || x < headW - 1) { vx = std::max(0.0, tick - 20 / px); clampView(); canvas->repaint(); } }
     updateHead(tick);
+    if (s.recorder && s.recorder->active()) over->repaint(); else if (liveShown) over->repaint();
+    liveShown = s.recorder && s.recorder->active();
 }
 
 /* ---------- view commands ---------- */

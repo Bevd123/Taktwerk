@@ -269,7 +269,7 @@ std::vector<int64_t> transition(Project& p, Pair pair, Transition kind) {
     const int ia = find(p, pair.a)->insert, ib = find(p, pair.b)->insert;
     std::vector<int64_t> made;
     auto add = [&](const std::string& path, Points pts) {
-        const int i = tk::ops::addAuto(p, path, len); if (i < 0) return; p.autos[(size_t)i].pts = std::move(pts);
+        const int i = tk::ops::addAuto(p, path, len); if (i < 0) return; p.autos[(size_t)i].pts = std::move(pts); p.autos[(size_t)i].fine = false;   // transition curves stay on the 6 tick grid
         const int track = tk::ops::freeTrack(p, from, len, below); made.push_back(addClip(p, makeClip(p, PClip::Auto, i, {}, track, from, len)).uid);
     };
     auto value = [&](const std::string& path) { const auto r = p.resolve(path); return r.def.norm(tk::ops::value(p, r)); };

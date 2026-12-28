@@ -22,6 +22,7 @@ public:
     bool isInterestedInFileDrag(const juce::StringArray&) override; void fileDragMove(const juce::StringArray&, int x, int y) override; void fileDragExit(const juce::StringArray&) override; void filesDropped(const juce::StringArray&, int x, int y) override;
 
     // view state
+    bool liveShown = false;
     Tool tool = Draw; bool stretchMode = false; double vx = 0, vy = 0, px = .125; float zy = 1; int curTrack = 0, tab = 0; std::set<int> tall;
     ct::Ids selection; std::optional<Range> range;
     std::map<int64_t, std::string> shownCurve;                                         // audio clips: the curve being edited
@@ -42,6 +43,7 @@ public:
     // commands
     void selectAll(); void removeSelected(); void copy(); void cut(); void paste(std::optional<double> at = {}); void duplicate(); void nudge(double dt, int dTrack);
     void muteSelected(); void uniqueSelected(); void splitSelected(double tick); void loopSelection(); void crossfadeSelected(); void mergeSelected(); void makeTransition(ct::Pair, ct::Transition);
+    void chooseTake(const std::string& group, int64_t uid);                             // loop recording: the take that is heard
     void openClip(int64_t uid); void placeAt(int track, double tick); void createAutomation(const std::string& path, int track, double tick, double len = 0);
     void addMarker(double tick, const juce::String& name);
     void curveCommand(const CurveRef&, const juce::String& label, const std::function<void(ct::Points&, double& len)>&);
@@ -73,7 +75,7 @@ private:
     void paintCanvas(juce::Graphics&); void paintClip(juce::Graphics&, const tk::PClip&, bool quiet, float scale); void drawClip(juce::Graphics&, const tk::PClip&, bool quiet, float scale); void paintAudio(juce::Graphics&, const tk::PClip&, juce::Rectangle<float> body, juce::Colour line, float alpha, float scale);
     void paintPattern(juce::Graphics&, const tk::PClip&, juce::Rectangle<float> body, juce::Colour line, float scale); void paintAuto(juce::Graphics&, const tk::PClip&, juce::Rectangle<float> clip, juce::Colour fill, juce::Colour line, juce::Colour body, float alpha);
     void paintCurve(juce::Graphics&, const ct::Points&, double off, const tk::PClip&, juce::Rectangle<float> clip, const juce::Colour* fill, juce::Colour line, juce::Colour body, float alpha, bool points);
-    void paintOverlaps(juce::Graphics&); void paintHeads(juce::Graphics&, int i0, int i1, float scale); void paintTop(juce::Graphics&, float scale); void paintOver(juce::Graphics&);
+    void paintOverlaps(juce::Graphics&); void paintHeads(juce::Graphics&, int i0, int i1, float scale); void paintTop(juce::Graphics&, float scale); void paintRecording(juce::Graphics&, float scale); void paintOver(juce::Graphics&);
     void text(juce::Graphics&, const juce::String&, float x, float y, float maxW, float size, juce::Colour, float scale, bool bold = false);
     juce::Image& cached(const juce::String& key, int w, int h, const std::function<void(juce::Graphics&)>& draw);
     juce::Colour colourOf(const tk::PClip&) const; juce::String nameOf(tk::PClip::Type, int ref, const std::string& sample) const; juce::String nameOf(const tk::PClip& c) const { return nameOf(c.type, c.ref, c.sample); }

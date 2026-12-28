@@ -68,6 +68,9 @@ public:
     /** immediate = true while loading (jump); otherwise glide click-free (about 10 ms) */
     virtual void setParam(int index, float value, bool immediate) { v[(size_t)index] = value; }
     virtual void setTempo(double bpm) {}
+    virtual void transport(bool playing, double tick) {}                 // start, stop, loop wrap, seek (plug-ins)
+    virtual int latency() const { return 0; }                            // frames (plug-ins; built-in instruments have none)
+    virtual void setOffline(bool) {}
     /** after all parameters were loaded with immediate = true, before audio starts: finish expensive preparation here (may allocate) */
     virtual void settle() {}
     // events take effect at the first frame of the next render(); the engine splits blocks at events

@@ -9,7 +9,7 @@ juce_add_binary_data(tkfonts SOURCES fonts/Barlow-Regular.ttf fonts/Barlow-SemiB
 # JUCE modules live once in this library; app and UI tests link it
 add_library(tkjuce STATIC)
 target_link_libraries(tkjuce PRIVATE juce::juce_audio_utils juce::juce_gui_extra PUBLIC juce::juce_recommended_config_flags)
-target_compile_definitions(tkjuce PUBLIC JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_JACK=0 JUCE_WASAPI=1 JUCE_DIRECTSOUND=1 JUCE_ASIO=0 JUCE_MODAL_LOOPS_PERMITTED=1 JUCE_STANDALONE_APPLICATION=1 INTERFACE $<TARGET_PROPERTY:tkjuce,COMPILE_DEFINITIONS>)
+target_compile_definitions(tkjuce PUBLIC JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_JACK=0 JUCE_WASAPI=1 JUCE_DIRECTSOUND=1 JUCE_ASIO=1 JUCE_MODAL_LOOPS_PERMITTED=1 JUCE_STANDALONE_APPLICATION=1 INTERFACE $<TARGET_PROPERTY:tkjuce,COMPILE_DEFINITIONS>)
 target_include_directories(tkjuce INTERFACE $<TARGET_PROPERTY:tkjuce,INCLUDE_DIRECTORIES>)
 set_target_properties(tkjuce PROPERTIES POSITION_INDEPENDENT_CODE ON)
 file(GLOB_RECURSE UI CONFIGURE_DEPENDS src/*.cpp)
@@ -30,3 +30,4 @@ if(TK_UI_EXCLUDE)   # regex, for building while somebody else is still writing a
 endif()
 add_executable(tk-ui-tests ${UITESTS})
 target_link_libraries(tk-ui-tests PRIVATE tkui)
+include(src/vst/vst.cmake)   # VST3 host definitions and test plug-ins (P2)

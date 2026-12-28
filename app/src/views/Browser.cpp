@@ -19,16 +19,16 @@ int64_t addAudioClip(tk::Project& q, const std::string& sid, double t) {
 }
 double playlistTick(const Session& s) { const double bar = s.p().barTicks(); return s.ui.song ? std::floor(s.tick() / bar) * bar : 0; }
 void addInstrument(Session& s, const std::string& type, int preset, bool replace) {
-    const auto* def = s.instrument(type); if (!def) return; const tk::Preset* pr = preset >= 0 && preset < (int)def->presets.size() ? &def->presets[(size_t)preset] : nullptr; const auto name = pr ? pr->name : def->name;
+    const auto* def = vst::lookup(s, type); if (!def) return; const tk::Preset* pr = preset >= 0 && preset < (int)def->presets.size() ? &def->presets[(size_t)preset] : nullptr; const auto name = pr ? pr->name : def->name;
     if (replace && s.curChannel() >= 0) {
-        const auto cid = s.ui.channel; s.edit("Instrument ersetzen", Channels, [&](tk::Project& q) { for (auto& c : q.channels) if (c.id == cid) { c.type = type; c.data = def->data; c.params = def->defaults(); c.name = name; if (pr) tk::ops::applyPreset(c, *def, *pr); } for (auto& a : q.autos) a.addr = q.resolve(a.target); });
+        const auto cid = s.ui.channel; vst::syncState(s); s.edit("Instrument ersetzen", Channels, [&](tk::Project& q) { for (auto& c : q.channels) if (c.id == cid) { tk::ops::setModule(c, type); c.name = name; if (pr) tk::ops::applyPreset(c, *def, *pr); } for (auto& a : q.autos) a.addr = q.resolve(a.target); });
         return s.toast("Channel spielt jetzt „"_u + str(name) + "“"_u);
     }
     std::string cid; s.edit("Channel hinzufügen"_u, Channels, [&](tk::Project& q) { const int i = tk::ops::addChannel(q, type); if (i < 0) return; auto& c = q.channels[(size_t)i]; c.name = name; if (pr) tk::ops::applyPreset(c, *def, *pr); cid = c.id; });
     s.ui.channel = cid; s.uiChanged(); s.toast("Channel „"_u + str(name) + "“ hinzugefügt"_u);
 }
 void addEffect(Session& s, const std::string& type, int preset) {
-    const auto* def = s.effect(type); const int i = s.ui.insert; if (!def || i < 0 || i >= (int)s.p().inserts.size()) return; const auto& ins = s.p().inserts[(size_t)i]; const auto where = str(ins.name);
+    const auto* def = vst::lookup(s, type); const int i = s.ui.insert; if (!def || i < 0 || i >= (int)s.p().inserts.size()) return; const auto& ins = s.p().inserts[(size_t)i]; const auto where = str(ins.name);
     int slot = -1; for (int k = 0; k < (int)ins.fx.size() && slot < 0; k++) if (ins.fx[(size_t)k].type.empty()) slot = k; if (slot < 0) return s.toast("Alle Effekt-Slots von „"_u + where + "“ sind belegt"_u);
     s.edit("Effekt hinzufügen"_u, Mixer, [&](tk::Project& q) { auto f = tk::ops::newFx(type); if (preset >= 0 && preset < (int)def->presets.size()) tk::ops::applyPreset(f, *def, def->presets[(size_t)preset]); q.inserts[(size_t)i].fx[(size_t)slot] = std::move(f); });
     s.toast(str(def->name) + " in „"_u + where + "“, Slot "_u + juce::String(slot + 1));
@@ -90,9 +90,9 @@ struct Browser::Tree final : juce::Component {
     explicit Tree(Browser& x) : b(x) { setTitle("Browser-Inhalt"); setWantsKeyboardFocus(false); }
     int rowAt(int y) const { auto i = std::upper_bound(b.list.begin(), b.list.end(), y, [](int v, const Row& r) { return v < r.y; }); if (i == b.list.begin()) return -1; --i; return y < i->y + i->h ? (int)(i - b.list.begin()) : -1; }
     juce::Rectangle<int> moreRect(const Row& r) const { return { getWidth() - 24, r.y + (r.h - 22) / 2, 22, 22 }; }
-    static bool hasMenu(const Row& r) { return r.kind != Kind::Hint && !(r.kind == Kind::Group && r.id != "user" && r.id != "computer"); }
+    static bool hasMenu(const Row& r) { return r.kind != Kind::Hint && !(r.kind == Kind::Group && r.id != "user" && r.id != "computer" && r.id != "plugins"); }
     /** the + of a group row */
-    static const char* action(const Row& r) { return r.id == "user" || r.id == "computer" ? "plus" : nullptr; }
+    static const char* action(const Row& r) { return r.id == "user" || r.id == "computer" || r.id == "plugins" ? "plus" : nullptr; }
     void paint(juce::Graphics& g) override {
         const auto clip = g.getClipBounds(); if (b.list.empty()) { g.setColour(col::ink3); g.setFont(font(13)); g.drawFittedText(b.onlyFav && b.query.isEmpty() ? "Noch keine Favoriten. Der Stern steht im Menü jedes Eintrags."_u : "Nichts gefunden."_u, getLocalBounds().removeFromTop(70).reduced(12, 8), juce::Justification::topLeft, 4); return; }
         auto it = std::upper_bound(b.list.begin(), b.list.end(), clip.getY(), [](int v, const Row& r) { return v < r.y; }); if (it != b.list.begin()) --it;
@@ -120,7 +120,7 @@ struct Browser::Tree final : juce::Component {
         b.grabKeyboardFocus(); pressed = dragging = false; const int i = rowAt(e.y); if (i < 0) return; const Row r = b.list[(size_t)i]; pressId = r.id;
         const auto popup = [&] { b.menuFor(r.id).showMenuAsync(juce::PopupMenu::Options()); };
         if (e.mods.isPopupMenu()) { b.select(r.id, false); if (hasMenu(r)) popup(); return; }
-        if (action(r) && e.x >= getWidth() - 50 && e.x < getWidth() - 4 - (hover == i || r.id == b.sel ? 22 : 0)) { r.id == "user" ? b.chooseFiles(false) : b.chooseFolder(); return; }
+        if (action(r) && e.x >= getWidth() - 50 && e.x < getWidth() - 4 - (hover == i || r.id == b.sel ? 22 : 0)) { if (r.id == "plugins") b.menuFor(r.id).showMenuAsync(juce::PopupMenu::Options()); else r.id == "user" ? b.chooseFiles(false) : b.chooseFolder(); return; }
         if (hasMenu(r) && e.x >= getWidth() - 26) { b.select(r.id, false); popup(); return; }
         if (r.kids && (e.x < 3 + r.depth * 13 + 18 || r.kind == Kind::Group || r.kind == Kind::Folder)) { b.sel = r.id; b.toggle(r.id); return; }
         pressed = true; b.select(r.id, true);
@@ -166,9 +166,10 @@ Browser::Browser(Session& x, const juce::File& settings) : View(x) {
     btn(useB, "plus", "", "Sample verwenden", [this] { menuFor(shown).showMenuAsync(juce::PopupMenu::Options().withTargetComponent(useB.get())); });
     tree = std::make_unique<Tree>(*this); port = std::make_unique<juce::Viewport>(); port->setViewedComponent(tree.get(), false); port->setScrollBarsShown(true, false); port->setScrollBarThickness(9); addAndMakeVisible(*port);
     wave = std::make_unique<Wave>(*this); addChildComponent(*wave);
-    indexFolders(); setSize(236, 700); rebuild();
+    plugins = vst::Service::of(s); vst::Catalog::get().addChangeListener(this);
+    indexFolders(); setSize(236, 700); rebuild(); vst::Catalog::get().scan();   // only new and changed files
 }
-Browser::~Browser() { stopTimer(); worker.reset(); song::stopJobs(); if (playing && s.stopPreview) s.stopPreview(); save(); song::cache().flush(); }
+Browser::~Browser() { vst::Catalog::get().removeChangeListener(this); stopTimer(); worker.reset(); song::stopJobs(); if (playing && s.stopPreview) s.stopPreview(); save(); song::cache().flush(); }
 juce::Component& Browser::treeArea() { return *tree; }
 int Browser::rowY(const juce::String& id) const { const auto* r = find(id); return r ? r->y + r->h / 2 : -1; }
 void Browser::save() {
@@ -212,6 +213,7 @@ Row group(const juce::String& id, const juce::String& label, const char* ic = nu
 Row instrumentRow(const tk::ModuleDef& d) { return row("i:" + str(d.id), str(d.name), Kind::Instrument, "keys", d.id); }
 Row effectRow(const tk::ModuleDef& d) { auto r = row("e:" + str(d.id), str(d.name), Kind::Effect, "fx", d.id); r.kids = !d.presets.empty(); return r; }
 Row presetRow(const tk::ModuleDef& d, int i, bool fx) { const auto& pr = d.presets[(size_t)i]; auto r = row((fx ? "ep:" : "ip:") + str(d.id) + ":" + str(pr.name), str(pr.name), fx ? Kind::Effect : Kind::Instrument, fx ? "fx" : "keys", d.id, i); r.note = str(pr.cat.empty() ? d.name : pr.cat); return r; }
+Row pluginRow(const vst::Info& x) { auto r = row((x.instrument ? "vi:" : "ve:") + str(x.type), x.name, x.instrument ? Kind::Instrument : Kind::Effect, x.instrument ? "keys" : "fx", x.type); r.note = x.maker; return r; }
 Row sampleRow(const juce::String& sid, const juce::String& name) { return row("s:" + sid, name, Kind::Sample, "wave", utf8(sid)); }
 Row fileRow(const juce::File& f) { return row(fileId(f), f.getFileName(), Kind::File, "wave", utf8(f.getFullPathName())); }
 Row channelRow(const tk::PChannel& c) { auto r = row("pc:" + str(c.id), str(c.name), Kind::Channel, nullptr, c.id); r.colour = hex(c.color); return r; }
@@ -238,6 +240,7 @@ void Browser::everything(std::vector<Row>& out) {
     for (auto& c : p.channels) add(channelRow(c), "Channel"); for (auto& c : p.patterns) add(patternRow(c), "Pattern"); for (auto& c : p.autos) add(autoRow(c), "Automation");
     for (auto* d : instruments()) { add(instrumentRow(*d), "Instrument"); for (int i = 0; i < (int)d->presets.size(); i++) add(presetRow(*d, i, false), str(d->name)); }
     for (auto* d : effects()) { add(effectRow(*d), "Effekt"); for (int i = 0; i < (int)d->presets.size(); i++) add(presetRow(*d, i, true), str(d->name)); }
+    for (auto& x : vst::Catalog::get().plugins()) add(pluginRow(x), x.maker + (x.instrument ? " · Instrument"_u : " · Effekt"_u));
     for (auto& [id, x] : userSamples(p)) add(sampleRow(str(id), str(x->name)), "Eigenes");
     for (auto& b : builtins()) add(sampleRow(b.id, b.name), b.cat);
     for (int i = 0; i < demos.size(); i++) add(row("d:" + demos[i].getFileName(), demoTitles[i], Kind::Demo, "play", utf8(demos[i].getFullPathName())), "Demo");
@@ -259,12 +262,13 @@ void Browser::build(std::vector<Row>& out) {
         if (add(group("project/patterns", "Patterns", "piano", juce::String((int)p.patterns.size())), 1)) for (auto& c : p.patterns) add(patternRow(c), 2);
         if (add(group("project/autos", "Automationen", "auto", juce::String((int)p.autos.size())), 1)) for (auto& c : p.autos) add(autoRow(c), 2);
         int n = 0; for (auto& m : p.inserts) for (auto& f : m.fx) n += !f.type.empty();
-        if (add(group("project/fx", "Verwendete Effekte", "fx", juce::String(n)), 1)) for (int i = 0; i < (int)p.inserts.size(); i++) for (auto& f : p.inserts[(size_t)i].fx) if (const auto* d = s.effect(f.type)) { auto r = row("pf:" + str(f.id), str(d->name), Kind::UsedFx, nullptr, f.id); r.insert = i; r.note = str(p.inserts[(size_t)i].name); r.colour = hex(p.inserts[(size_t)i].color); add(r, 2); }
+        if (add(group("project/fx", "Verwendete Effekte", "fx", juce::String(n)), 1)) for (int i = 0; i < (int)p.inserts.size(); i++) for (auto& f : p.inserts[(size_t)i].fx) if (!f.type.empty()) { auto r = row("pf:" + str(f.id), vst::moduleName(f), Kind::UsedFx, nullptr, f.id); r.insert = i; r.note = str(p.inserts[(size_t)i].name); r.colour = hex(p.inserts[(size_t)i].color); add(r, 2); }
         if (add(group("project/inserts", "Mixer-Inserts", "mixer", juce::String((int)p.inserts.size())), 1)) for (int i = 0; i < (int)p.inserts.size(); i++) { auto r = row("pi:" + juce::String(i), str(p.inserts[(size_t)i].name), Kind::Insert); r.insert = i; r.colour = hex(p.inserts[(size_t)i].color); add(r, 2); }
     }
     if (add(group("presets", "Presets", "dice"), 0)) for (auto* d : instruments()) if (!d->presets.empty() && add(group("presets/" + str(d->id), str(d->name), nullptr, juce::String((int)d->presets.size())), 1)) for (int i = 0; i < (int)d->presets.size(); i++) add(presetRow(*d, i, false), 2);
     if (add(group("inst", "Instrumente", "keys"), 0)) { std::string cat; bool open = false; for (auto* d : instruments()) { if (d->cat != cat) { cat = d->cat; open = add(group("inst/" + str(cat), str(cat)), 1); } if (open) add(instrumentRow(*d), 2); } }
     if (add(group("fx", "Effekte", "fx"), 0)) { std::string cat; bool open = false; for (auto* d : effects()) { if (d->cat != cat) { cat = d->cat; open = add(group("fx/" + str(cat), str(cat)), 1); } if (open && add(effectRow(*d), 2)) for (int i = 0; i < (int)d->presets.size(); i++) add(presetRow(*d, i, true), 3); } }
+    pluginRows(add);
     if (add(group("samples", "Samples", "wave"), 0)) { juce::StringArray cats; for (auto& b : builtins()) cats.addIfNotAlreadyThere(b.cat); for (auto& c : cats) { int n = 0; for (auto& b : builtins()) n += b.cat == c; if (add(group("samples/" + c, c, nullptr, juce::String(n)), 1)) for (auto& b : builtins()) if (b.cat == c) add(sampleRow(b.id, b.name), 2); } }
     if (add(group("user", "Eigene Samples", "import", juce::String((int)p.samples.size())), 0)) { if (p.samples.empty()) hintRow("user/hint", "Audiodateien hierher ziehen oder mit + importieren", 1); else { std::vector<Row> own; for (auto& [id, x] : userSamples(p)) own.push_back(sampleRow(str(id), str(x->name))); if (order != Sort::Name) for (auto& r : own) leafInfo(r); arrange(own); for (auto& r : own) add(r, 1); } }
     if (add(group("computer", "Computer", "save", juce::String(dirs.size())), 0)) {
@@ -280,6 +284,22 @@ void Browser::build(std::vector<Row>& out) {
     }
     if (add(group("demos", "Demo-Projekte", "play"), 0)) for (int i = 0; i < demos.size(); i++) add(row("d:" + demos[i].getFileName(), demoTitles[i], Kind::Demo, "play", utf8(demos[i].getFullPathName())), 1);
 }
+/** installed plug-ins by kind and maker, the blocked ones, and how far the search is */
+void Browser::pluginRows(const std::function<bool(Row, int)>& add) {
+    auto& c = vst::Catalog::get(); const auto all = c.plugins(); const auto blocked = c.blocked();
+    if (!add(group("plugins", "Plug-ins", "link", juce::String((int)all.size())), 0)) return;
+    auto hint = [&](const juce::String& id, const juce::String& text) { add(row(id, text, Kind::Hint), 1); };
+    if (c.scanning()) { const auto q = c.progress(); hint("plugins/progress", q.total ? "Suche läuft: "_u + juce::String(std::min(q.done + 1, q.total)) + " von " + juce::String(q.total) + " · "_u + q.current : "Suche läuft …"_u); }
+    else if (all.empty()) hint("plugins/hint", "Keine VST3-Plug-ins gefunden. Mit + suchen oder einen Ordner hinzufügen."_u);
+    for (const bool instruments : { true, false }) {
+        std::map<juce::String, std::vector<const vst::Info*>> makers; int n = 0; for (auto& x : all) if (x.instrument == instruments) { makers[x.maker.isEmpty() ? juce::String("Ohne Hersteller") : x.maker].push_back(&x); n++; }
+        const juce::String id = instruments ? "plugins/inst" : "plugins/fx"; if (!n || !add(group(id, instruments ? "Instrumente" : "Effekte", nullptr, juce::String(n)), 1)) continue;
+        for (auto& [maker, list_] : makers) if (add(group(id + "/" + maker, maker, nullptr, juce::String((int)list_.size())), 2)) for (auto* x : list_) add(pluginRow(*x), 3);
+    }
+    if (!blocked.empty() && add(group("plugins/blocked", "Blockiert", nullptr, juce::String((int)blocked.size())), 1))
+        for (auto& b : blocked) { auto r = row("vb:" + b.file, juce::File(b.file).getFileNameWithoutExtension(), Kind::Blocked, "lock", utf8(b.file)); r.sub = b.reason; add(r, 2); }
+}
+void Browser::changeListenerCallback(juce::ChangeBroadcaster*) { rebuild(); repaint(); }
 void Browser::rebuild() {
     std::vector<Row> out;
     if (matchMode && query.isEmpty() && !onlyFav) ranked(out);
@@ -315,6 +335,7 @@ void Browser::select(const juce::String& id, bool audition) {
         case Kind::Auto: s.ui.source = { tk::PClip::Auto, r.ref }; s.uiChanged(); break;
         case Kind::Insert: s.ui.insert = r.insert; s.uiChanged(); break;
         case Kind::Instrument: s.hint("Doppelklick legt einen neuen Channel an"); break;
+        case Kind::Blocked: s.hint(r.label + ": " + r.sub + ". Im Menü: erneut versuchen"); break;
         case Kind::Effect: if (s.ui.insert >= 0 && s.ui.insert < (int)s.p().inserts.size()) s.hint("Doppelklick lädt den Effekt in „"_u + str(s.p().inserts[(size_t)s.ui.insert].name) + "“"_u); break;
         default: break;
     }
@@ -398,6 +419,14 @@ juce::PopupMenu Browser::menuFor(const juce::String& id) {
     if (r.kind == Kind::Auto) item("In der Playlist malen", [r](Browser& b) { b.activate(r.id); });
     if (r.kind == Kind::UsedFx) item("Effekt öffnen"_u, [r](Browser& b) { b.activate(r.id); });
     if (r.kind == Kind::Insert) item("Im Mixer zeigen", [r](Browser& b) { b.activate(r.id); });
+    if (r.kind == Kind::Blocked) item("Erneut versuchen", [r](Browser&) { vst::Catalog::get().retry(str(r.ref)); });
+    if (r.id == "plugins") {
+        auto& c = vst::Catalog::get();
+        item("Nach neuen Plug-ins suchen", [](Browser&) { vst::Catalog::get().scan(); }, !c.scanning());
+        item("Alle neu prüfen"_u, [](Browser&) { vst::Catalog::get().scan(true); }, !c.scanning());
+        item("Plug-in-Ordner hinzufügen …"_u, [](Browser& b) { b.pluginChooser = std::make_unique<juce::FileChooser>("Ordner mit VST3-Plug-ins"); b.pluginChooser->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectDirectories, [](const juce::FileChooser& f) { if (f.getResult().isDirectory()) { vst::Catalog::get().addFolder(f.getResult()); vst::Catalog::get().scan(); } }); });
+        for (auto& d : c.folders()) item("Ordner entfernen: "_u + juce::File(d).getFileName(), [d](Browser&) { vst::Catalog::get().removeFolder(juce::File(d)); vst::Catalog::get().scan(); });
+    }
     if (r.kind == Kind::Demo) item("Demo laden", [r](Browser& b) { b.activate(r.id); });
     if (r.id == "user") { item("Audiodateien importieren …"_u, [](Browser& b) { b.chooseFiles(false); }); item("Stems importieren …"_u, [](Browser& b) { b.chooseFiles(true); }); }
     if (r.id == "computer") item("Musikordner hinzufügen …"_u, [](Browser& b) { b.chooseFolder(); });

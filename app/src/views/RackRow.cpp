@@ -1,4 +1,5 @@
 #include "RackParts.h"
+#include "../vst/Ui.h"
 namespace ui::rack {
 Row::Row(RackView& view, std::string channelId) : r(view), id(std::move(channelId)), pan(view.s, "ch/" + id + "/pan", ""), vol(view.s, "ch/" + id + "/vol", "") {
     addAndMakeVisible(pan); addAndMakeVisible(vol); setRepaintsOnMouseActivity(false);
@@ -52,7 +53,8 @@ void Row::paint(juce::Graphics& g) {
         const auto name = zone(Name).toFloat(); const juce::Colour base(0xff3a353d);
         juce::Path box; box.addRoundedRectangle(name, 4); g.setColour(base.interpolatedWith(colour, cur ? .46f : hover == Name ? .38f : .24f)); g.fillPath(box);
         { juce::Graphics::ScopedSaveState state(g); g.reduceClipRegion(box); g.setColour(colour); g.fillRect(name.withWidth(5)); }
-        g.setColour(!audible ? col::ink3 : cur ? juce::Colours::white : col::ink); g.setFont(font(13)); g.drawText(str(c.name), name.withTrimmedLeft(12).withTrimmedRight(4).toNearestInt(), juce::Justification::centredLeft, true);
+        g.setColour(!audible ? col::ink3 : cur ? juce::Colours::white : col::ink); g.setFont(font(13)); if (tk::moduleMissing(c)) { g.setColour(col::warn); g.fillEllipse(name.getRight() - 9, name.getY() + 3, 6, 6); g.setColour(col::ink3); }
+        g.drawText(str(c.name), name.withTrimmedLeft(12).withTrimmedRight(4).toNearestInt(), juce::Justification::centredLeft, true);
         const auto act = zone(Act).toFloat(); g.setColour(col::well); g.fillRoundedRectangle(act, 3);
         if (lit > .02f) { g.setColour(col::cool); auto in = act.reduced(2); g.fillRoundedRectangle(in.removeFromBottom(std::max(2.f, in.getHeight() * lit)), 2); }
         if (cur) { g.setColour(col::acc); g.drawRoundedRectangle(act.expanded(1), 4, 2); }
@@ -123,7 +125,7 @@ void Row::mouseMove(const juce::MouseEvent& e) {
         const auto* ns = notes(); if (!ns) return;
         if (roll) return r.s.hint(str(c.name) + ": " + juce::String((int)ns->size()) + " Noten, Klick öffnet das Piano Roll"_u);
         const int i = stepAt(e.position.x); juce::String t = str(c.name) + " · Step "_u + juce::String(i + 1); for (auto& n : *ns) if (nt::stepIndex(n) == i) { t << " · "_u << juce::roundToInt(n.vel * 100) << " % · "_u << str(nt::noteName((int)n.key)); break; } r.s.hint(t);
-    } else if (z == Name) { const auto* d = r.s.instrument(c.type); r.s.hint(str(c.name) + " · "_u + str(d ? d->name : c.type) + (c.insert >= 0 && c.insert < (int)r.s.p().inserts.size() ? " · "_u + str(r.s.p().inserts[(size_t)c.insert].name) : juce::String())); }
+    } else if (z == Name) { r.s.hint(str(c.name) + " · "_u + vst::moduleName(c) + (c.insert >= 0 && c.insert < (int)r.s.p().inserts.size() ? " · "_u + str(r.s.p().inserts[(size_t)c.insert].name) : juce::String())); }
 }
 void Row::mouseExit(const juce::MouseEvent&) { const auto old = hover; hover = None; if (old == Name || old == Ins) repaint(zone(old)); }
 

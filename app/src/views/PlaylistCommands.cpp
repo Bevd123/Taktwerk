@@ -1,4 +1,7 @@
 // Playlist commands, context menus, shortcuts and drop targets.
+#include "tk/external.h"
+#include "../vst/Ui.h"
+#include "../Recorder.h"
 #include "views/PlaylistParts.h"
 #include "tk/stems.h"
 #include "tk/remix.h"
@@ -91,7 +94,7 @@ void PlaylistView::crossfadeSelected() {
     change("Crossfade", Playlist, [&](Project& x) { ct::crossfade(x, selection); });
 }
 void PlaylistView::makeTransition(ct::Pair pair, ct::Transition kind) {
-    std::vector<int64_t> made; change("Übergang"_u, Playlist | Autos | Mixer, [&](Project& x) { made = ct::transition(x, pair, kind); });
+    vst::syncState(s); std::vector<int64_t> made; change("Übergang"_u, Playlist | Autos | Mixer, [&](Project& x) { made = ct::transition(x, pair, kind); });
     if (kind != ct::Transition::Fade && made.empty()) s.toast("Kein freier Effekt-Slot: nur der Crossfade wurde angelegt");
     else s.hint(kind == ct::Transition::Fade ? "Crossfade angelegt" : "Übergang angelegt, die Kurven sind frei bearbeitbar"_u);
     if (kind != ct::Transition::Fade) s.setSong(true);
@@ -290,14 +293,14 @@ void PlaylistView::targets(juce::PopupMenu& m, const std::function<void(std::str
     juce::PopupMenu channels, mixer;
     for (const auto& c : p.channels) {
         juce::PopupMenu x; const auto base = "ch/" + c.id + "/"; item(x, base + "vol"); item(x, base + "pan"); item(x, base + "pitch"); item(x, base + "on"); x.addSeparator();
-        if (const auto* d = s.instrument(c.type)) for (const auto& q : d->params) item(x, base + "p/" + q.id);
+        if (const auto* d = tk::moduleDef(c)) for (const auto& q : d->params) item(x, base + "p/" + q.id);
         juce::PopupMenu arp, echo; for (const char* k : { "arpMode", "arpRate", "arpOct", "arpGate" }) item(arp, base + k); for (const char* k : { "echoN", "echoTime", "echoFb", "echoPitch" }) item(echo, base + k);
         x.addSeparator(); x.addSubMenu("Arpeggiator", arp); x.addSubMenu("Echo", echo);
         channels.addSubMenu(str(c.name), x);
     }
     for (size_t i = 0; i < p.inserts.size(); i++) {
         juce::PopupMenu x; const auto base = "mx/" + std::to_string(i) + "/"; for (const char* k : { "vol", "pan", "width", "eqL", "eqM", "eqH", "on" }) item(x, base + k);
-        for (const auto& fx : p.inserts[i].fx) if (const auto* d = fx.type.empty() ? nullptr : s.effect(fx.type)) { juce::PopupMenu y; item(y, base + "fx/" + fx.id + "/~on"); item(y, base + "fx/" + fx.id + "/~mix"); for (const auto& q : d->params) item(y, base + "fx/" + fx.id + "/" + q.id); x.addSubMenu(str(d->name), y); }
+        for (const auto& fx : p.inserts[i].fx) if (const auto* d = fx.type.empty() ? nullptr : tk::moduleDef(fx)) { juce::PopupMenu y; item(y, base + "fx/" + fx.id + "/~on"); item(y, base + "fx/" + fx.id + "/~mix"); for (const auto& q : d->params) item(y, base + "fx/" + fx.id + "/" + q.id); x.addSubMenu(str(d->name), y); }
         mixer.addSubMenu(str(p.inserts[i].name), x);
     }
     m.addSubMenu("Channels", channels, !p.channels.empty()); m.addSubMenu("Mixer", mixer);
@@ -305,7 +308,7 @@ void PlaylistView::targets(juce::PopupMenu& m, const std::function<void(std::str
 void PlaylistView::createAutomation(const std::string& path, int track, double t, double len) {
     if (s.p().resolve(path).kind == tk::ParamAddr::None) return; std::string id; int64_t uid = 0;
     change("Automation anlegen", Autos | Playlist, [&](Project& x) {
-        const double L = len > 0 ? len : x.barTicks() * 4; const int i = tk::ops::addAuto(x, path, L); if (i < 0) return;
+        const double L = len > 0 ? len : x.barTicks() * 4; const int i = tk::ops::addAuto(x, path, L); if (i < 0) return; x.autos[(size_t)i].fine = false;   // drawn curves: 6 tick grid
         auto c = ct::makeClip(x, PClip::Auto, i, {}, 0, t, L); c.track = track >= 0 ? track : tk::ops::freeTrack(x, c.t, L); uid = c.uid; id = x.autos[(size_t)i].id; ct::addClip(x, c);
     });
     if (id.empty()) return; select({ uid }); setSource(PClip::Auto, id);
@@ -346,6 +349,16 @@ Menu PlaylistView::clipMenu(int64_t u, std::optional<double> t) {
         m.sub("Tempo", rates);
         if (auto remix = remixMenu(u); remix.m.getNumItems()) m.sub("Remix", remix.m);
         if (song::canTakeApart()) m.item(str(song::kTakeApartName), [this, u] { song::takeApart(s, u); });
+        m.item("Clip rendern", [this, u] { if (s.renderClip) s.renderClip(u); else runBounce(s, clipJob(s, u)); });
+        if (!cp.group.empty()) {   // the passes of a loop recording: one is heard, the others wait underneath
+            std::vector<PClip> takes; for (const auto& q : s.p().clips) if (q.group == cp.group && q.type == PClip::Audio && q.sample == cp.sample && q.track == cp.track) takes.push_back(q);
+            std::sort(takes.begin(), takes.end(), [](const PClip& a, const PClip& b) { return a.off < b.off; });
+            if (takes.size() > 1) {
+                juce::PopupMenu list; int n = 0;
+                for (const auto& q : takes) list.addItem("Take " + juce::String(++n), true, !q.mute, [this, id = q.uid, group = cp.group] { chooseTake(group, id); });
+                m.sub("Takes", list);
+            }
+        }
         m.item("Crossfade", [this] { crossfadeSelected(); }, overlap);
         if (const auto pair = ct::transitionPair(s.p(), u, selection); pair.a) {
             if (openTransitionHook) m.item("Übergang …"_u, [this, pair = pair] { openTransitionHook(s, pair.a, pair.b); });
@@ -378,6 +391,12 @@ Menu PlaylistView::clipMenu(int64_t u, std::optional<double> t) {
     m.item("Pattern aus Auswahl", [this] { mergeSelected(); }, std::any_of(all.begin(), all.end(), [](const PClip& q) { return q.type == PClip::Pattern; }));
     m.item("Loop auf Auswahl", [this] { loopSelection(); }, true, false, "Strg+L").sep().item("Löschen"_u, [this] { removeSelected(); }, true, false, "Entf");
     return m;
+}
+void PlaylistView::chooseTake(const std::string& group, int64_t uid) {
+    change("Take wählen"_u, Playlist, [&](Project& x) {
+        for (auto& q : x.clips) if (q.group == group && q.type == PClip::Audio) q.mute = q.uid != uid;
+        const auto i = std::find_if(x.clips.begin(), x.clips.end(), [&](const PClip& q) { return q.uid == uid; }); if (i != x.clips.end()) std::rotate(i, i + 1, x.clips.end());   // drawn on top
+    });
 }
 Menu PlaylistView::pointMenu(int64_t u, int i) {
     Menu m; const auto ref = curveOf(u); const auto* pts = curvePoints(ref); if (!pts || i < 0 || i >= (int)pts->size()) return m; const auto q = (*pts)[(size_t)i];
@@ -507,7 +526,7 @@ std::optional<PlaylistView::Ghost> PlaylistView::dropInfo(const juce::var& d) co
     const auto id = utf8(dnd::id(d)); const auto& p = s.p();
     if (dnd::is(d, "sample")) { const auto q = p.sample(id); if (!q) return {}; return Ghost { 0, 0, ct::makeClip(p, PClip::Audio, -1, id, 0, 0).d, hex(kAudioColour), str(q->name) }; }
     if (dnd::is(d, "pattern") || dnd::is(d, "auto")) { const auto type = dnd::is(d, "auto") ? PClip::Auto : PClip::Pattern; const int i = type == PClip::Auto ? s.autom(id) : s.pattern(id); if (i < 0) return {}; const auto c = ct::makeClip(p, type, i, {}, 0, 0); return Ghost { 0, 0, c.d, colourOf(c), nameOf(c) }; }
-    if (dnd::is(d, "instrument")) { const auto* def = s.instrument(id); if (!def) return {}; const int pr = dnd::preset(d); return Ghost { 0, 0, p.barTicks(), col::warn, str(pr >= 0 && pr < (int)def->presets.size() ? def->presets[(size_t)pr].name : def->name) }; }
+    if (dnd::is(d, "instrument")) { const auto* def = ui::vst::lookup(s, id); if (!def) return {}; const int pr = dnd::preset(d); return Ghost { 0, 0, p.barTicks(), col::warn, str(pr >= 0 && pr < (int)def->presets.size() ? def->presets[(size_t)pr].name : def->name) }; }
     return {};
 }
 bool PlaylistView::isInterestedInDragSource(const SourceDetails& d) { return dropInfo(d.description).has_value(); }
@@ -518,7 +537,7 @@ void PlaylistView::itemDragExit(const SourceDetails&) { dropGhost.reset(); over-
 void PlaylistView::itemDropped(const SourceDetails& d) {
     dropGhost.reset(); over->repaint(); const auto info = dropInfo(d.description); if (!info) return; const auto [track, t] = dropPlace(d.localPosition); const auto id = utf8(dnd::id(d.description));
     if (dnd::is(d.description, "instrument")) {
-        const auto* def = s.instrument(id); const int pr = dnd::preset(d.description); const auto name = utf8(info->name); std::string channel, pattern; int64_t uid = 0;
+        const auto* def = ui::vst::lookup(s, id); const int pr = dnd::preset(d.description); const auto name = utf8(info->name); std::string channel, pattern; int64_t uid = 0;
         change("Instrument einfügen"_u, Channels | Patterns | Playlist, [&](Project& x) {
             const int ci = tk::ops::addChannel(x, id); if (ci < 0) return; auto& ch = x.channels[(size_t)ci]; if (pr >= 0 && pr < (int)def->presets.size()) tk::ops::applyPreset(ch, *def, def->presets[(size_t)pr]); ch.name = name; channel = ch.id;
             const std::string colour = ch.color; const int pi = tk::ops::addPattern(x, name); x.patterns[(size_t)pi].color = colour; pattern = x.patterns[(size_t)pi].id;

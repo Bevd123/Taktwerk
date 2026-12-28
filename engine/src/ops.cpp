@@ -1,5 +1,6 @@
 #include "tk/ops.h"
 #include "tk/dsp.h"
+#include "external_host.h"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -55,7 +56,7 @@ bool defaultName(const std::string& n) { return n.rfind("Insert ", 0) == 0 && n.
 template <class F> void remapInserts(Project& p, F&& to) {
     auto home = [&](int x) { return std::max(0, to(x)); };
     for (auto& c : p.channels) c.insert = home(c.insert); for (auto& c : p.clips) c.insert = home(c.insert);
-    for (auto& m : p.inserts) { std::map<int, float> s; for (auto& [k, v] : m.sends) if (to(k) >= 0) s[to(k)] = v; m.sends = std::move(s); for (auto& f : m.fx) if (auto d = Defs::get().effects.find(f.type); d != Defs::get().effects.end()) if (const int sc = d->second.index("sc"); sc >= 0 && sc < (int)f.params.size()) f.params[(size_t)sc] = (float)home((int)std::lround(f.params[(size_t)sc])); }
+    for (auto& m : p.inserts) { std::map<int, float> s; for (auto& [k, v] : m.sends) if (to(k) >= 0) s[to(k)] = v; m.sends = std::move(s); for (auto& f : m.fx) if (const ModuleDef* d = moduleDef(f)) if (const int sc = d->index("sc"); sc >= 0 && sc < (int)f.params.size()) f.params[(size_t)sc] = (float)home((int)std::lround(f.params[(size_t)sc])); }
     for (auto& a : p.autos) if (a.target.rfind("mx/", 0) == 0) { const auto e = a.target.find('/', 3); if (e == std::string::npos) continue; const int k = to(std::atoi(a.target.substr(3, e - 3).c_str())); if (k < 0) { a.target.clear(); continue; } std::string rest = a.target.substr(e); if (rest.rfind("/send/", 0) == 0) { const int t = to(std::atoi(rest.c_str() + 6)); if (t < 0) { a.target.clear(); continue; } rest = "/send/" + std::to_string(t); } a.target = "mx/" + std::to_string(k) + rest; }
     for (size_t i = 1; i < p.inserts.size(); i++) if (defaultName(p.inserts[i].name)) p.inserts[i].name = "Insert " + std::to_string(i);
 }
@@ -82,7 +83,7 @@ std::string path(const Project& p, const ParamAddr& a) {
 }
 std::string displayName(const Project& p, const ParamAddr& a) {
     switch (a.kind) { case ParamAddr::None: return "?"; case ParamAddr::Tempo: case ParamAddr::Swing: case ParamAddr::MasterPitch: case ParamAddr::XFade: return a.def.name; case ParamAddr::ChOn: case ParamAddr::ChVol: case ParamAddr::ChPan: case ParamAddr::ChPitch: case ParamAddr::ChOther: case ParamAddr::ChParam: return p.channels[(size_t)a.a].name + ": " + a.def.name;
-        case ParamAddr::Send: return p.inserts[(size_t)a.a].name + " → " + (a.b < (int)p.inserts.size() ? p.inserts[(size_t)a.b].name : "?"); case ParamAddr::FxMix: case ParamAddr::FxOn: case ParamAddr::FxParam: { const auto& f = p.inserts[(size_t)a.a].fx[(size_t)a.b]; auto i = Defs::get().effects.find(f.type); return p.inserts[(size_t)a.a].name + " · " + (i == Defs::get().effects.end() ? f.type : i->second.name) + ": " + a.def.name; } default: return p.inserts[(size_t)a.a].name + ": " + a.def.name; }
+        case ParamAddr::Send: return p.inserts[(size_t)a.a].name + " → " + (a.b < (int)p.inserts.size() ? p.inserts[(size_t)a.b].name : "?"); case ParamAddr::FxMix: case ParamAddr::FxOn: case ParamAddr::FxParam: { const auto& f = p.inserts[(size_t)a.a].fx[(size_t)a.b]; const ModuleDef* d = moduleDef(f); return p.inserts[(size_t)a.a].name + " · " + (d ? d->name : f.type) + ": " + a.def.name; } default: return p.inserts[(size_t)a.a].name + ": " + a.def.name; }
 }
 std::string format(const ParamDef& d, float v) {
     char b[64]; auto f = [&](const char* fmt, auto... x) { std::snprintf(b, sizeof b, fmt, x...); std::string s = b; std::replace(s.begin(), s.end(), '.', ','); return s; };
@@ -94,22 +95,50 @@ std::string format(const ParamDef& d, float v) {
 }
 std::string freshId(const char* pre) { static const auto t0 = std::chrono::system_clock::now().time_since_epoch().count() / 1000; char b[48]; std::snprintf(b, sizeof b, "%s%llx%llx", pre, (unsigned long long)t0, (unsigned long long)newUid()); return b; }
 
+namespace {
+/** type, data, parameters. false: unknown built-in type */
+template <class M> bool module(M& m, const std::string& type, const std::unordered_map<std::string, ModuleDef>& builtIn) {
+    m.type = type; m.ext = {};
+    if (isExternal(type)) { ext::describe(type, "{}", {}, m.params, m.ext); m.data = m.ext.def->data.empty() ? "{}" : m.ext.def->data; if (!m.ext.missing) { m.ext = {}; ext::describe(type, m.data, {}, m.params, m.ext); } return true; }
+    const auto i = builtIn.find(type); if (i == builtIn.end()) { m.params.clear(); m.data.clear(); return false; }
+    m.params = i->second.defaults(); m.data = i->second.data; return true;
+}
+}
+void setModule(PChannel& c, const std::string& type) { module(c, type, Defs::get().instruments); }
+void setModule(PFx& f, const std::string& type) { module(f, type, Defs::get().effects); }
+void relinkExternal(Project& p) {
+    auto again = [](auto& m) {
+        if (!isExternal(m.type) || !m.ext.def) return;
+        std::vector<std::pair<std::string, float>> stored; for (size_t k = 0; k < std::min(m.params.size(), m.ext.def->params.size()); k++) stored.push_back({ m.ext.def->params[k].id, m.params[k] });
+        ext::describe(m.type, m.data, stored, m.params, m.ext);
+    };
+    for (auto& c : p.channels) again(c); for (auto& m : p.inserts) for (auto& f : m.fx) again(f);
+    resolveAutos(p);
+}
 int addChannel(Project& p, const std::string& type, int at) {
-    const auto i = Defs::get().instruments.find(type); if (i == Defs::get().instruments.end()) return -1; PChannel c {}; c.id = freshId("c"); c.type = type; c.name = i->second.name; c.data = i->second.data; c.params = i->second.defaults(); c.vol = .8f; c.arpRate = 3; c.arpOct = 1; c.arpGate = .8f; c.echoTime = 36; c.echoFb = .55f; c.color = kPalette[p.channels.size() * 3 % 10];
+    PChannel c {}; if (!module(c, type, Defs::get().instruments)) return -1; c.id = freshId("c"); c.name = moduleDef(c)->name; c.vol = .8f; c.arpRate = 3; c.arpOct = 1; c.arpGate = .8f; c.echoTime = 36; c.echoFb = .55f; c.color = kPalette[p.channels.size() * 3 % 10];
     if (at < 0 || at > (int)p.channels.size()) at = (int)p.channels.size(); p.channels.insert(p.channels.begin() + at, std::move(c)); for (auto& q : p.patterns) q.notes.insert(q.notes.begin() + at, std::vector<PNote>()); resolveAutos(p); return at;
 }
 void removeChannel(Project& p, int i) { p.channels.erase(p.channels.begin() + i); for (auto& q : p.patterns) q.notes.erase(q.notes.begin() + i); resolveAutos(p); dropDeadAutos(p); }
 void moveChannel(Project& p, int from, int to) { if (from == to) return; moveItem(p.channels, from, to); for (auto& q : p.patterns) moveItem(q.notes, from, to); resolveAutos(p); }
 int cloneChannel(Project& p, int i) { auto c = p.channels[(size_t)i]; c.id = freshId("c"); c.name += " 2"; p.channels.insert(p.channels.begin() + i + 1, std::move(c)); for (auto& q : p.patterns) { auto n = q.notes[(size_t)i]; for (auto& x : n) x.uid = newUid(); q.notes.insert(q.notes.begin() + i + 1, std::move(n)); } resolveAutos(p); return i + 1; }
-static void preset(std::vector<float>& v, std::string& data, const ModuleDef& d, const Preset& q) { const int sc = d.index("sc"); const float keep = sc >= 0 && sc < (int)v.size() ? v[(size_t)sc] : 0; v = d.defaults(); for (auto& [i, x] : q.params) v[(size_t)i] = x; if (sc >= 0) v[(size_t)sc] = keep; if (!q.data.empty()) data = q.data; }
-void applyPreset(PChannel& c, const ModuleDef& d, const Preset& q) { preset(c.params, c.data, d, q); } void applyPreset(PFx& f, const ModuleDef& d, const Preset& q) { preset(f.params, f.data, d, q); }
+/** `d` lists the preset's indices; `own` (external modules: the project's order) the values */
+static void preset(std::vector<float>& v, std::string& data, const ModuleDef& d, const ModuleDef& own, const Preset& q, bool external) {
+    // an external preset that only brings a state leaves the values: the application captures them afterwards
+    if (external && q.params.empty() && !q.data.empty()) { data = q.data; return; }
+    const int sc = own.index("sc"); const float keep = sc >= 0 && sc < (int)v.size() ? v[(size_t)sc] : 0; v = own.defaults();
+    for (auto& [i, x] : q.params) if (i >= 0 && i < (int)d.params.size()) { const int k = &own == &d ? i : own.index(d.params[(size_t)i].id); if (k >= 0) v[(size_t)k] = x; }
+    if (sc >= 0) v[(size_t)sc] = keep; if (!q.data.empty()) data = q.data;
+}
+void applyPreset(PChannel& c, const ModuleDef& d, const Preset& q) { preset(c.params, c.data, d, isExternal(c.type) && c.ext.def ? *c.ext.def : d, q, isExternal(c.type)); }
+void applyPreset(PFx& f, const ModuleDef& d, const Preset& q) { preset(f.params, f.data, d, isExternal(f.type) && f.ext.def ? *f.ext.def : d, q, isExternal(f.type)); }
 int addPattern(Project& p, const std::string& name) { PPattern q; q.id = freshId("p"); q.name = name.empty() ? "Pattern " + std::to_string(p.patterns.size() + 1) : name; q.len = 0; q.notes.resize(p.channels.size()); q.color = kPalette[p.patterns.size() % 10]; p.patterns.push_back(std::move(q)); return (int)p.patterns.size() - 1; }
 int clonePattern(Project& p, int i) { auto q = p.patterns[(size_t)i]; q.id = freshId("p"); q.name += " Kopie"; for (auto& l : q.notes) for (auto& n : l) n.uid = newUid(); p.patterns.insert(p.patterns.begin() + i + 1, std::move(q)); for (auto& c : p.clips) if (c.type == PClip::Pattern && c.ref > i) c.ref++; return i + 1; }
 static void dropRef(Project& p, PClip::Type t, int i) { eraseClips(p, [&](const PClip& c) { return c.type == t && c.ref == i; }); for (auto& c : p.clips) if (c.type == t && c.ref > i) c.ref--; }
 void removePattern(Project& p, int i) { p.patterns.erase(p.patterns.begin() + i); dropRef(p, PClip::Pattern, i); if (p.patterns.empty()) addPattern(p, ""); }
-int addAuto(Project& p, const std::string& target, double len) { PAuto a; a.id = freshId("a"); a.target = target; a.addr = p.resolve(target); if (a.addr.kind == ParamAddr::None) return -1; a.name = displayName(p, a.addr); a.len = len; const float n = a.addr.def.norm(value(p, a.addr)); a.pts = { { 0, n, 0, false, false }, { len, n, 0, false, false } }; a.color = kPalette[(p.autos.size() * 3 + 5) % 10]; p.autos.push_back(std::move(a)); return (int)p.autos.size() - 1; }
+int addAuto(Project& p, const std::string& target, double len) { PAuto a; a.id = freshId("a"); a.target = target; a.addr = p.resolve(target); if (a.addr.kind == ParamAddr::None) return -1; a.name = displayName(p, a.addr); a.len = len; a.fine = true; const float n = a.addr.def.norm(value(p, a.addr)); a.pts = { { 0, n, 0, false, false }, { len, n, 0, false, false } }; a.color = kPalette[(p.autos.size() * 3 + 5) % 10]; p.autos.push_back(std::move(a)); return (int)p.autos.size() - 1; }
 void removeAuto(Project& p, int i) { p.autos.erase(p.autos.begin() + i); dropRef(p, PClip::Auto, i); }
-PFx newFx(const std::string& type) { PFx f; f.id = freshId("f"); f.type = type; f.on = true; f.mix = 1; if (auto i = Defs::get().effects.find(type); i != Defs::get().effects.end()) { f.params = i->second.defaults(); f.data = i->second.data; } return f; }
+PFx newFx(const std::string& type) { PFx f {}; f.id = freshId("f"); f.on = true; f.mix = 1; setModule(f, type); return f; }
 int addInsert(Project& p) { if (p.inserts.size() >= 256) return 255; /* the loader's limit: no new one, callers get the last */ PInsert m {}; m.name = p.inserts.empty() ? "Master" : "Insert " + std::to_string(p.inserts.size()); m.vol = .8f; m.width = 1; m.fx.resize(8); if (!p.inserts.empty()) m.sends[0] = .8f; m.color = p.inserts.empty() ? "#e8705f" : "#6d666b"; p.inserts.push_back(std::move(m)); return (int)p.inserts.size() - 1; }
 void removeInsert(Project& p, int i) {
     if (i <= 0 || i >= (int)p.inserts.size()) return; std::vector<char> fed; for (auto& m : p.inserts) fed.push_back(!m.sends.empty());

@@ -1,5 +1,6 @@
 #include "Kit.h"
 #include "Icons.h"
+#include "AudioHost.h"
 #include <BinaryData.h>
 namespace ui {
 juce::Colour hex(const std::string& x, juce::Colour f) { return x.size() == 7 && x[0] == '#' ? juce::Colour(0xff000000u | (uint32_t)juce::String(x.c_str() + 1).getHexValue32()) : f; }
@@ -45,7 +46,8 @@ void ParamControl::mouseWheelMove(const juce::MouseEvent& e, const juce::MouseWh
 void ParamControl::mouseEnter(const juce::MouseEvent&) { if (valid) tell(); }
 bool ParamControl::keyPressed(const juce::KeyPress& k) { const int d = k == juce::KeyPress::upKey || k == juce::KeyPress::rightKey ? 1 : k == juce::KeyPress::downKey || k == juce::KeyPress::leftKey ? -1 : 0; if (!d || !valid) return false; once(def.step >= 1 || !def.options.empty() ? s.value(p) + (float)d * std::max(1.f, def.step) : def.denorm(def.norm(s.value(p)) + (float)d * .02f)); return true; }
 void paramMenu(juce::PopupMenu& m, Session& s, const std::string& p) {
-    m.addItem("Automation-Clip erstellen"_u, [&s, p] { const auto& q = s.p(); const double bar = q.barTicks(), t = q.loopOn ? q.loopA : 0, len = q.loopOn ? q.loopB - q.loopA : std::max(bar * 4, q.songLen()); std::string id; s.edit("Automation-Clip", Autos | Playlist, [&](tk::Project& x) { const int a = tk::ops::addAuto(x, p, len); if (a < 0) return; tk::PClip c {}; c.type = tk::PClip::Auto; c.ref = a; c.t = t; c.d = len; c.gain = c.rate = 1; c.uid = tk::newUid(); c.track = tk::ops::freeTrack(x, t, len); tk::ops::growTracks(x, c.track + 1); x.clips.push_back(c); id = x.autos[(size_t)a].id; }); if (id.empty()) return; s.ui.source = { tk::PClip::Auto, id }; s.setSong(true); s.uiChanged(); s.openView("playlist"); s.toast("Automation-Clip liegt in der Playlist"); });
+    m.addItem("Automation-Clip erstellen"_u, [&s, p] { const auto& q = s.p(); const double bar = q.barTicks(), t = q.loopOn ? q.loopA : 0, len = q.loopOn ? q.loopB - q.loopA : std::max(bar * 4, q.songLen()); std::string id; s.edit("Automation-Clip", Autos | Playlist, [&](tk::Project& x) { const int a = tk::ops::addAuto(x, p, len); if (a < 0) return; x.autos[(size_t)a].fine = false; tk::PClip c {}; c.type = tk::PClip::Auto; c.ref = a; c.t = t; c.d = len; c.gain = c.rate = 1; c.uid = tk::newUid(); c.track = tk::ops::freeTrack(x, t, len); tk::ops::growTracks(x, c.track + 1); x.clips.push_back(c); id = x.autos[(size_t)a].id; }); if (id.empty()) return; s.ui.source = { tk::PClip::Auto, id }; s.setSong(true); s.uiChanged(); s.openView("playlist"); s.toast("Automation-Clip liegt in der Playlist"); });
+    midiMenu(m, p);
 }
 void ParamControl::menu() {
     Menu m; m.head(str(def.name)).item("Zurücksetzen"_u, [this] { once(def.def); }, true, false, "Doppelklick"); if (def.options.empty()) m.item("Wert eingeben …"_u, [this] { const float k = def.unit == "%" ? 100.f : 1.f; ask(str(def.name), juce::String(s.value(p) * k, 3).trimCharactersAtEnd("0").trimCharactersAtEnd("."), [this, k](juce::String t) { t = t.replaceCharacter(',', '.').trim(); if (t.containsAnyOf("0123456789")) once(t.getFloatValue() / k); }, str(tk::ops::format(def, def.min)) + " bis " + str(tk::ops::format(def, def.max))); });

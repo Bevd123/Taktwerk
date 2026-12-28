@@ -1,5 +1,6 @@
 #include "RackParts.h"
 #include "SampleEditor.h"
+#include "../vst/Ui.h"
 namespace ui::rack {
 namespace {
 std::vector<tk::PNote> clipboard;                                              // copied notes of one channel
@@ -10,6 +11,7 @@ void instrumentItems(Menu& m, Session& s, const std::function<void(std::string)>
     for (auto& [id, d] : tk::Defs::get().instruments) if (std::find(std::begin(kOrder), std::end(kOrder), id) == std::end(kOrder)) l.push_back(&d);
     std::vector<std::string> cats; for (auto* d : l) if (std::find(cats.begin(), cats.end(), d->cat) == cats.end()) cats.push_back(d->cat);
     for (auto& c : cats) { m.head(c.empty() ? juce::String("Weitere") : str(c)); for (auto* d : l) if (d->cat == c) m.item(str(d->name), [run, id = d->id] { run(id); }); }
+    vst::addPluginMenu(m.m, true, run);
 }
 juce::String withSample(const std::string& data, const std::string& sample) {
     auto v = juce::JSON::parse(str(data)); if (!v.isObject()) v = juce::var(new juce::DynamicObject()); v.getDynamicObject()->setProperty("sample", str(sample)); return juce::JSON::toString(v, true);
@@ -102,7 +104,7 @@ void RackView::syncRows() {
     if (!same) {
         std::map<std::string, std::unique_ptr<Row>> old; for (auto& row : rows) { auto key = row->id; old[key] = std::move(row); } rows.clear();
         for (auto& c : ch) { auto i = old.find(c.id); if (i != old.end() && i->second) rows.push_back(std::move(i->second)); else { rows.push_back(std::make_unique<Row>(*this, c.id)); content->addAndMakeVisible(*rows.back()); } }
-        drop = {};
+        drop = {}; content->repaint();                                        // the "no channels" text comes and goes
     }
     for (auto& row : rows) row->sync();
 }
@@ -154,7 +156,7 @@ void RackView::setStrip(bool b) { stripOn = b; layout(); for (auto& row : rows) 
 // ---------- channel commands ----------
 void RackView::select(const std::string& id) { if (s.ui.channel == id || s.channel(id) < 0) return; s.ui.channel = id; s.uiChanged(); }
 std::string RackView::addChannel(const std::string& type, int at, int preset) {
-    const auto* d = s.instrument(type); if (!d) return {}; std::string id;
+    const auto* d = vst::lookup(s, type); if (!d) return {}; std::string id;
     s.edit("Channel hinzufügen"_u, Channels | Notes | Patterns, [&](tk::Project& p) { const int i = tk::ops::addChannel(p, type, at); auto& c = p.channels[(size_t)i]; if (preset >= 0 && preset < (int)d->presets.size()) { tk::ops::applyPreset(c, *d, d->presets[(size_t)preset]); c.name = d->presets[(size_t)preset].name; } id = c.id; });
     select(id); scrollToChannel(s.channel(id)); return id;
 }
@@ -166,19 +168,19 @@ std::string RackView::addSample(const std::string& sample, int at) {
 namespace {
 /** keeps id, colour, mixing and notes; automation of parameters the new instrument does not have is removed */
 void swapInstrument(tk::Project& p, int i, const tk::ModuleDef& d, int preset) {
-    auto& c = p.channels[(size_t)i]; const auto old = tk::Defs::get().instruments.find(c.type); const bool named = old != tk::Defs::get().instruments.end() && c.name != old->second.name;
-    c.type = d.id; c.params = d.defaults(); c.data = d.data;
+    auto& c = p.channels[(size_t)i]; const auto* old = tk::moduleDef(c); const bool named = old && c.name != old->name;
+    tk::ops::setModule(c, d.id);
     if (preset >= 0 && preset < (int)d.presets.size()) { tk::ops::applyPreset(c, d, d.presets[(size_t)preset]); c.name = d.presets[(size_t)preset].name; } else if (!named) c.name = d.name;
     for (int a = (int)p.autos.size(); a-- > 0;) { p.autos[(size_t)a].addr = p.resolve(p.autos[(size_t)a].target); if (p.autos[(size_t)a].addr.kind == tk::ParamAddr::None) tk::ops::removeAuto(p, a); }
 }
 }
 void RackView::replaceInstrument(const std::string& id, const std::string& type, int preset) {
-    const auto* d = s.instrument(type); const int i = s.channel(id); if (!d || i < 0) return;
-    s.edit("Instrument ersetzen", Channels | Autos | Playlist, [&](tk::Project& p) { swapInstrument(p, i, *d, preset); });
+    const auto* d = vst::lookup(s, type); const int i = s.channel(id); if (!d || i < 0) return;
+    vst::syncState(s); s.edit("Instrument ersetzen", Channels | Autos | Playlist, [&](tk::Project& p) { swapInstrument(p, i, *d, preset); });
 }
 void RackView::useSample(const std::string& id, const std::string& sample) {
     const auto smp = s.p().sample(sample); const auto* d = s.instrument("sampler"); const int i = s.channel(id); if (!smp || !d || i < 0) return;
-    s.edit("Sample ersetzen", Channels | Autos | Playlist, [&](tk::Project& p) { if (p.channels[(size_t)i].type != "sampler") swapInstrument(p, i, *d, -1); auto& c = p.channels[(size_t)i]; c.name = smp->name.empty() ? c.name : smp->name; c.data = utf8(withSample(c.data, sample)); });
+    vst::syncState(s); s.edit("Sample ersetzen", Channels | Autos | Playlist, [&](tk::Project& p) { if (p.channels[(size_t)i].type != "sampler") swapInstrument(p, i, *d, -1); auto& c = p.channels[(size_t)i]; c.name = smp->name.empty() ? c.name : smp->name; c.data = utf8(withSample(c.data, sample)); });
 }
 void RackView::importFiles(const juce::StringArray& files, const std::string& onto, int at) {
     std::vector<std::shared_ptr<tk::Sample>> loaded; juce::String failed;
@@ -189,7 +191,7 @@ void RackView::importFiles(const juce::StringArray& files, const std::string& on
     }
     if (failed.isNotEmpty()) s.toast("„"_u + failed + "“ lässt sich nicht lesen"_u); else if (loaded.empty()) s.toast("Das ist keine Audiodatei");
     const auto* d = s.instrument("sampler"); if (loaded.empty() || !d) return; std::string last; const int target = s.channel(onto);
-    s.edit(loaded.size() > 1 ? "Samples als Channels" : "Sample als Channel", Channels | Notes | Patterns | Samples | Autos | Playlist, [&](tk::Project& p) {
+    vst::syncState(s); s.edit(loaded.size() > 1 ? "Samples als Channels" : "Sample als Channel", Channels | Notes | Patterns | Samples | Autos | Playlist, [&](tk::Project& p) {
         int pos = at, k = 0;
         for (auto& smp : loaded) {
             const auto sid = tk::ops::addSample(p, smp); int i = k == 0 ? target : -1;
@@ -201,12 +203,12 @@ void RackView::importFiles(const juce::StringArray& files, const std::string& on
 }
 void RackView::deleteChannel(const std::string& id) {
     const int i = s.channel(id); if (i < 0) return; const bool sel = s.ui.channel == id;
-    s.edit("Channel löschen"_u, Channels | Notes | Patterns | Autos | Playlist, [&](tk::Project& p) { tk::ops::removeChannel(p, i); });
+    vst::syncState(s); s.edit("Channel löschen"_u, Channels | Notes | Patterns | Autos | Playlist, [&](tk::Project& p) { tk::ops::removeChannel(p, i); });
     if (sel && !s.p().channels.empty()) select(s.p().channels[0].id);
 }
 void RackView::cloneChannel(const std::string& id, bool withNotes) {
     const int i = s.channel(id); if (i < 0) return; std::string copy;
-    s.edit("Channel klonen", Channels | Notes | Patterns, [&](tk::Project& p) {
+    vst::syncState(s); s.edit("Channel klonen", Channels | Notes | Patterns, [&](tk::Project& p) {
         std::vector<std::string> names; for (auto& c : p.channels) names.push_back(c.name); const auto name = nextName(p.channels[(size_t)i].name, names);
         const int k = tk::ops::cloneChannel(p, i); p.channels[(size_t)k].name = name; copy = p.channels[(size_t)k].id; if (!withNotes) for (auto& q : p.patterns) q.notes[(size_t)k].clear();
     });

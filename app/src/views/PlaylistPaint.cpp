@@ -1,4 +1,5 @@
 // Playlist drawing. Note previews, waveforms and labels are cached as images keyed by content and colour.
+#include "../Recorder.h"
 #include "views/PlaylistParts.h"
 #include "views/BrowserSongs.h"
 #include "views/SampleEditor.h"
@@ -369,11 +370,29 @@ void PlaylistView::paintOver(juce::Graphics& g) {
         g.setColour(q.colour.withAlpha(.18f)); g.fillRoundedRectangle(r, 3); g.setColour(q.colour); g.drawRoundedRectangle(r.reduced(.5f), 3, 1);
         text(g, q.name, r.getX() + 6, r.getY() + 9, r.getWidth() - 8, 11, col::ink, scale);
     };
+    if (s.recorder && s.recorder->active()) paintRecording(g, scale);
     if (dropGhost) box(*dropGhost); else if (ghost && !act) box(*ghost);
     if (marquee) { g.setColour(juce::Colour(0x1aefe9e4)); g.fillRect(*marquee); g.setColour(col::ink); const float d[] = { 4, 3 }; const auto r = *marquee; for (const auto& l : { juce::Line<float>(r.getTopLeft(), r.getTopRight()), juce::Line<float>(r.getTopRight(), r.getBottomRight()), juce::Line<float>(r.getBottomRight(), r.getBottomLeft()), juce::Line<float>(r.getBottomLeft(), r.getTopLeft()) }) g.drawDashedLine(l, d, 2, 1); }
     if (range) if (const auto* c = ct::find(s.p(), range->clip)) {
         const auto r = rectOf(*c); const juce::Rectangle<float> sel(X(range->from), r.getY(), (float)((range->to - range->from) * px), r.getHeight()); g.setColour(col::acc.withAlpha(.24f)); g.fillRect(sel); g.setColour(col::acc); g.fillRect(sel.getX(), sel.getY(), 1.5f, sel.getHeight()); g.fillRect(sel.getRight() - 1.5f, sel.getY(), 1.5f, sel.getHeight());
     }
     if (cutLine) { g.setColour(col::acc); g.fillRect(std::round(X(cutLine->t)) - .25f, Y(std::min(cutLine->a, cutLine->b)), 1.5f, Y(std::max(cutLine->a, cutLine->b) + 1) - Y(std::min(cutLine->a, cutLine->b))); }
+}
+/** the clip that grows while recording, on the track it will land on */
+void PlaylistView::paintRecording(juce::Graphics& g, float scale) {
+    const auto live = s.recorder->live(); if (!s.ui.song || live.to <= live.from) return;
+    const int track = tk::ops::freeTrack(s.p(), live.from, live.to - live.from), n = (int)rows.size() - 1; if (track >= n) return;
+    const juce::Rectangle<float> r(X(live.from), Y(track) + 1, std::max(3.f, (float)((live.to - live.from) * px)), (float)rowH(track) - 2); if (r.getBottom() < kTop || r.getY() > over->getHeight()) return;
+    juce::Graphics::ScopedSaveState save(g); g.reduceClipRegion(headW, kTop, over->getWidth() - headW, over->getHeight() - kTop);
+    const juce::Colour red(0xffe0453a); g.setColour(juce::Colour(0xf0381c1e)); g.fillRoundedRectangle(r, 3);
+    const auto body = r.withTrimmedTop(15).reduced(0, 2); g.setColour(juce::Colour(0xffff9a8c));
+    for (size_t i = 0; i < live.wave.size(); i++) {
+        const float x = X(live.wave[i].first), w = std::max(1.f, i + 1 < live.wave.size() ? X(live.wave[i + 1].first) - x : 1.f);
+        const float lo = juce::jlimit(-1.f, 1.f, live.wave[i].second.first), hi = juce::jlimit(-1.f, 1.f, live.wave[i].second.second);
+        g.fillRect(x, body.getCentreY() - hi * body.getHeight() / 2, w, std::max(1.f, (hi - lo) * body.getHeight() / 2));
+    }
+    for (const auto& q : live.notes) g.fillRect(X(q[0]), body.getBottom() - (float)juce::jlimit(0.0, 1.0, (q[2] - 24) / 72) * body.getHeight(), std::max(2.f, (float)(q[1] * px)), 2.f);
+    g.setColour(red); g.drawRoundedRectangle(r.reduced(.5f), 3, 1.5f);
+    text(g, "Aufnahme", r.getX() + 6, r.getY() + 9, r.getWidth() - 8, 11, col::ink, scale, true);
 }
 } // namespace ui

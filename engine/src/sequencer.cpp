@@ -249,7 +249,8 @@ struct Sequencer::Impl {
     }
 
     // ---- automation ----
-    void apply(int autoIndex, double local) {
+    void apply(int autoIndex, double local) { apply(autoIndex, local, qt); }
+    void apply(int autoIndex, double local, double frame) {
         const PAuto& a = P->autos[(size_t)autoIndex];
         const double v = paramValue(a, local);
         const auto slot = (size_t)autoSlot[(size_t)autoIndex];
@@ -258,7 +259,17 @@ struct Sequencer::Impl {
         const bool tempo = a.addr.kind == ParamAddr::Tempo;
         if (tempo) setBpm(v);
         Event e = make(tempo ? Event::Tempo : Event::Param); e.autoIndex = autoIndex; e.value = (float)v;
-        push(qt, tempo ? PrioTempo : PrioParam, e);
+        push(frame, tempo ? PrioTempo : PrioParam, e);
+    }
+    /** curves that are only heard (no influence on the tempo map or on which notes play) follow tick by tick between the grid points */
+    void follow(double a, double b) {
+        for (double k = std::floor(a + kEps) + 1; k < b + kEps; k += 1)
+            for (const int i : autoClips) {
+                const PClip& c = P->clips[(size_t)i]; const PAuto& curve = P->autos[(size_t)c.ref]; const auto kind = curve.addr.kind;
+                if (!curve.fine || kind == ParamAddr::Tempo || kind == ParamAddr::Swing || kind == ParamAddr::ChOther) continue;
+                // up to and including the clip's end, so that a ride arrives where it was let go; the grid point b belongs to the next quantum
+                if (k > c.t + kEps && k <= c.t + c.d + kEps && (k < b - kEps || std::abs(k - (c.t + c.d)) < kEps)) apply(c.ref, k - c.t + c.off, qt + (k - a) * fpt);
+            }
     }
     void setBpm(double v) { bpm = v; fpt = 60 / (v * kPPQ) * sr; }
     void sendTempo() { Event e = make(Event::Tempo); e.autoIndex = -1; e.value = (float)bpm; push(qt, PrioTempo, e); }
@@ -422,6 +433,7 @@ struct Sequencer::Impl {
             if (c.t < b && c.t + c.d > a) apply(c.ref, a - c.t + c.off);
         }
         auto T = [&](double tick) { return qt + (tick - a) * fpt; };
+        if (song) follow(a, b);
         hits.clear();
         if (song) {
             for (const int i : patClips) {

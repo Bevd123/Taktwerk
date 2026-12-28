@@ -4,6 +4,7 @@
 #include "Kit.h"
 #include "tk/sampletools.h"
 #include "BrowserSongs.h"
+#include "../vst/Ui.h"
 namespace ui {
 /* ---------- actions, also usable from other views. The add* helpers work inside an edit; the others are one undo step ---------- */
 int addSamplerChannel(tk::Project&, const std::string& sampleId, const std::string& name);             // channel index, -1 if there is no sampler
@@ -17,9 +18,9 @@ std::vector<juce::String> sampleUses(const tk::Project&, const std::string& samp
 
 struct SongInfo { double seconds = 0, bpm = 0, downbeat = 0; tk::st::Key key; bool done = false, reliable = false; tk::PSong song; };
 
-class Browser final : public View, public juce::FileDragAndDropTarget, private juce::Timer {
+class Browser final : public View, public juce::FileDragAndDropTarget, private juce::Timer, private juce::ChangeListener {
 public:
-    enum class Kind { Group, Hint, Channel, Pattern, Auto, UsedFx, Insert, Instrument, Effect, Sample, Demo, Folder, File };
+    enum class Kind { Group, Hint, Channel, Pattern, Auto, UsedFx, Insert, Instrument, Effect, Sample, Demo, Folder, File, Blocked };
     struct Row { juce::String id, label, note, sub; const char* ic = nullptr; juce::Colour colour; Kind kind = Kind::Group; std::string ref; int preset = -1, insert = -1; bool kids = false, open = false, fav = false; int depth = 0, y = 0, h = 24; };
     /** settings: where favourites, open folders and music folders are stored; default: the user's application data */
     explicit Browser(Session&, const juce::File& settings = {}); ~Browser() override;
@@ -45,6 +46,7 @@ public:
     juce::Component& treeArea(); int rowY(const juce::String& id) const;                                // in treeArea coordinates, -1 if not listed
 private:
     struct Tree; struct Wave; struct Worker;
+    void changeListenerCallback(juce::ChangeBroadcaster*) override; void pluginRows(const std::function<bool(Row, int)>& add); std::shared_ptr<vst::Service> plugins; std::unique_ptr<juce::FileChooser> pluginChooser;
     void timerCallback() override; void arrange(std::vector<Row>&) const; void ranked(std::vector<Row>&); tk::PSong reference(juce::String& name) const; std::optional<SongInfo> songOf(const Row&) const; void setInfo(const juce::String& id, const song::Analysis&);
     void rebuild(); void build(std::vector<Row>&); void everything(std::vector<Row>&); void leafInfo(Row&); juce::String signature() const;
     void showPreview(const juce::String& rowId, bool play); void play(double from); void stopPlaying(); void analyse(const juce::String& rowId); void load(const juce::File&, bool audition);

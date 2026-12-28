@@ -1,5 +1,6 @@
 // Mixer: master pinned left, scrolling insert strips with meters and sends, effect pane for the selected insert. Web: js/views/mixer.js
 #include "Mixer.h"
+#include "../vst/Ui.h"
 namespace ui::mix {
 namespace {
 constexpr int kStripW = 67, kMasterW = 78, kStep = kStripW + 1, kAddW = 44, kPaneW = 252;
@@ -102,7 +103,7 @@ struct MixerView::Strip : juce::Component, juce::DragAndDropTarget, juce::Settab
         const bool rt = sel != i && sel > 0, non = rt && src.sends.count(i), nbad = rt && !non && !tk::ops::canRoute(q, sel, i), anySolo = std::any_of(q.inserts.begin(), q.inserts.end(), [](const tk::PInsert& x) { return x.solo; });
         const bool heard = s.shown(onp) >= .5f, ncur = sel == i, noff = i > 0 && (!heard || (anySolo && !m.solo)), isDest = src.sends.count(i) > 0;
         juce::String n; n << str(m.name) << '|' << str(m.color) << '|' << m.xside << (int)heard << (int)m.solo << (int)noff << (int)ncur << (int)isDest << '|' << (rt ? sel : -1) << (int)non << (int)nbad; juce::StringArray names; int st[kSlots] = {};
-        for (int k = 0; k < kSlots && k < (int)m.fx.size(); k++) if (const auto& f = m.fx[(size_t)k]; !f.type.empty()) { st[k] = f.on ? 2 : 1; const auto* d = s.effect(f.type); names.add(d ? str(d->name) : str(f.type)); }
+        for (int k = 0; k < kSlots && k < (int)m.fx.size(); k++) if (const auto& f = m.fx[(size_t)k]; !f.type.empty()) { st[k] = f.on ? 2 : 1; names.add(vst::moduleName(f)); }
         for (int k = 0; k < kSlots; k++) n << st[k];
         if (n != sig) {
             sig = n; name = str(m.name); colour = hex(m.color); cur = ncur; off = noff; dest = isDest; on = non; bad = nbad; isSolo = m.solo; std::copy(st, st + kSlots, slots);

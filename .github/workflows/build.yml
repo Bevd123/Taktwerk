@@ -1,7 +1,7 @@
 name: Build
 on:
   push:
-    branches: [main, schritt-3]
+    branches: [main, schritt-3, schritt-4]
   workflow_dispatch:
 permissions:
   contents: read

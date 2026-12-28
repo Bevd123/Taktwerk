@@ -1,10 +1,11 @@
 #include "Mixer.h"
+#include "../vst/Ui.h"
 #include <optional>
 namespace ui::mix {
 namespace {
 struct Clip { bool one; std::vector<tk::PFx> fx; }; std::optional<Clip> clipboard;
 const tk::ModuleDef* def(const std::string& t) { auto& m = tk::Defs::get().effects; auto i = m.find(t); return i == m.end() ? nullptr : &i->second; }
-juce::String fxName(const std::string& t) { auto* d = def(t); return d ? str(d->name) : str(t); }
+juce::String fxName(const std::string& t) { auto* d = def(t); if (d) return str(d->name); if (auto x = vst::Catalog::get().find(t)) return x->name; return str(t); }
 bool valid(const Session& s, int i) { return i >= 0 && i < (int)s.p().inserts.size(); }
 bool used(const Session& s, int i, int k) { return valid(s, i) && k >= 0 && k < (int)s.p().inserts[(size_t)i].fx.size() && !s.p().inserts[(size_t)i].fx[(size_t)k].type.empty(); }
 tk::PFx& at(tk::Project& p, int i, int k) { auto& v = p.inserts[(size_t)i].fx; if ((int)v.size() < kSlots) v.resize(kSlots); return v[(size_t)k]; }
@@ -27,13 +28,13 @@ void toggleRoute(Session& s, int from, int to) {
 }
 void openFx(Session& s, int i, int k) { if (used(s, i, k)) s.openPlugin({ "", i, s.p().inserts[(size_t)i].fx[(size_t)k].id }); }
 bool putFx(Session& s, int i, int k, const std::string& type, int preset, bool open) {
-    const auto* d = def(type); if (!d || !valid(s, i)) return false; if (k < 0) k = freeSlot(s, i); if (k < 0 || k >= kSlots) { full(s); return false; }
+    const auto* d = vst::lookup(s, type); if (!d || !valid(s, i)) return false; if (k < 0) k = freeSlot(s, i); if (k < 0 || k >= kSlots) { full(s); return false; }
     auto f = tk::ops::newFx(type); if (preset >= 0 && preset < (int)d->presets.size()) tk::ops::applyPreset(f, *d, d->presets[(size_t)preset]);
-    s.edit(str(d->name) + " einfügen"_u, Mixer, [&](tk::Project& p) { at(p, i, k) = f; resolve(p); }); select(s, i); if (open) openFx(s, i, k); return true;
+    vst::syncState(s); s.edit(str(d->name) + " einfügen"_u, Mixer, [&](tk::Project& p) { at(p, i, k) = f; resolve(p); }); select(s, i); if (open) openFx(s, i, k); return true;
 }
 void moveSlot(Session& s, int a, int sa, int b, int sb, bool copy) {
     if ((a == b && sa == sb) || !used(s, a, sa) || !valid(s, b) || sb < 0 || sb >= kSlots) return;
-    s.edit(copy ? "Effekt kopieren" : "Effekt verschieben", Mixer, [&](tk::Project& p) {
+    vst::syncState(s); s.edit(copy ? "Effekt kopieren" : "Effekt verschieben", Mixer, [&](tk::Project& p) {
         const tk::PFx f = at(p, a, sa);
         if (copy) at(p, b, sb) = clone(f);
         else if (a == b) { at(p, a, sa); auto& v = p.inserts[(size_t)a].fx; v.erase(v.begin() + sa); v.insert(v.begin() + sb, f); }
@@ -45,18 +46,18 @@ void moveSlot(Session& s, int a, int sa, int b, int sb, bool copy) {
         resolve(p);
     });
 }
-void removeSlot(Session& s, int i, int k) { if (used(s, i, k)) s.edit("Effekt entfernen", Mixer, [&](tk::Project& p) { at(p, i, k) = tk::PFx {}; resolve(p); }); }
+void removeSlot(Session& s, int i, int k) { if (!used(s, i, k)) return; vst::syncState(s); s.edit("Effekt entfernen", Mixer, [&](tk::Project& p) { at(p, i, k) = tk::PFx {}; resolve(p); }); }
 void togglePower(Session& s, int i, int k) { if (used(s, i, k)) s.edit("Effekt an/aus", Mixer, [&](tk::Project& p) { at(p, i, k).on = !at(p, i, k).on; }); }
 void loadPreset(Session& s, int i, int k, int preset) {
-    if (!used(s, i, k)) return; const auto* d = def(s.p().inserts[(size_t)i].fx[(size_t)k].type); if (!d || preset < 0 || preset >= (int)d->presets.size()) return;
+    if (!used(s, i, k)) return; const auto* d = tk::moduleDef(s.p().inserts[(size_t)i].fx[(size_t)k]); if (!d || preset < 0 || preset >= (int)d->presets.size()) return;
     s.edit("Preset laden", Mixer | Params, [&](tk::Project& p) { tk::ops::applyPreset(at(p, i, k), *d, d->presets[(size_t)preset]); }); s.toast("Preset „"_u + str(d->presets[(size_t)preset].name) + "“ geladen"_u);
 }
-void copySlot(Session& s, int i, int k) { if (!used(s, i, k)) return; clipboard = Clip { true, { s.p().inserts[(size_t)i].fx[(size_t)k] } }; s.toast("Effekt kopiert"); }
-void pasteSlot(Session& s, int i, int k) { if (!clipboard || !clipboard->one || !valid(s, i) || k < 0 || k >= kSlots) return; s.edit("Effekt einfügen", Mixer, [&](tk::Project& p) { at(p, i, k) = clone(clipboard->fx[0]); resolve(p); }); }
-void copyChain(Session& s, int i) { if (!valid(s, i)) return; clipboard = Clip { false, s.p().inserts[(size_t)i].fx }; s.toast("Effektkette kopiert"); }
+void copySlot(Session& s, int i, int k) { if (!used(s, i, k)) return; vst::syncState(s); clipboard = Clip { true, { s.p().inserts[(size_t)i].fx[(size_t)k] } }; s.toast("Effekt kopiert"); }
+void pasteSlot(Session& s, int i, int k) { if (!clipboard || !clipboard->one || !valid(s, i) || k < 0 || k >= kSlots) return; vst::syncState(s); s.edit("Effekt einfügen", Mixer, [&](tk::Project& p) { at(p, i, k) = clone(clipboard->fx[0]); resolve(p); }); }
+void copyChain(Session& s, int i) { if (!valid(s, i)) return; vst::syncState(s); clipboard = Clip { false, s.p().inserts[(size_t)i].fx }; s.toast("Effektkette kopiert"); }
 void pasteChain(Session& s, int i) {
     if (!clipboard || !valid(s, i)) return; if (clipboard->one) { const int k = freeSlot(s, i); if (k < 0) return full(s); return pasteSlot(s, i, k); }
-    s.edit("Effektkette einfügen", Mixer, [&](tk::Project& p) { auto& v = p.inserts[(size_t)i].fx; v.clear(); for (auto& f : clipboard->fx) v.push_back(clone(f)); v.resize(kSlots); resolve(p); });
+    vst::syncState(s); s.edit("Effektkette einfügen", Mixer, [&](tk::Project& p) { auto& v = p.inserts[(size_t)i].fx; v.clear(); for (auto& f : clipboard->fx) v.push_back(clone(f)); v.resize(kSlots); resolve(p); });
 }
 void addInsert(Session& s) {
     if ((int)s.p().inserts.size() >= kMaxInserts) return s.toast("Mehr als " + juce::String(kMaxInserts - 1) + " Inserts gehen nicht.");
@@ -65,7 +66,7 @@ void addInsert(Session& s) {
 void removeInsert(Session& s, int i) {
     if (i <= 0 || !valid(s, i)) return; if (s.p().inserts.size() <= 2) return s.toast("Ein Insert muss bleiben.");
     const auto name = str(s.p().inserts[(size_t)i].name); const int cur = s.ui.insert; s.ui.insert = std::min(cur > i ? cur - 1 : cur, (int)s.p().inserts.size() - 2);
-    s.edit("Insert entfernen", Whole, [&](tk::Project& p) { tk::ops::removeInsert(p, i); });
+    vst::syncState(s); s.edit("Insert entfernen", Whole, [&](tk::Project& p) { tk::ops::removeInsert(p, i); });
     s.toast("„"_u + name + "“ entfernt – Strg+Z holt es zurück."_u);
 }
 void moveInsert(Session& s, int i, int dir) {
@@ -99,7 +100,7 @@ juce::PopupMenu effectMenu(std::function<void(std::string, int)> run) {
         if (!d->presets.empty()) { auto sub = std::make_unique<juce::PopupMenu>(); sub->addItem("Standard", [run, id = d->id] { run(id, -1); }); sub->addSeparator(); for (size_t n = 0; n < d->presets.size(); n++) sub->addItem(str(d->presets[n].name), [run, id = d->id, n] { run(id, (int)n); }); it.subMenu = std::move(sub); }
         c->second.addItem(std::move(it));
     }
-    juce::PopupMenu m; for (auto& [n, x] : cats) m.addSubMenu(str(n), x); return m;
+    juce::PopupMenu m; for (auto& [n, x] : cats) m.addSubMenu(str(n), x); vst::addPluginMenu(m, false, [run](std::string t) { run(t, -1); }); return m;
 }
 juce::PopupMenu stripMenu(Session& s, int i, std::function<void()> renameUi) {
     if (!valid(s, i)) return {}; const auto& x = s.p().inserts[(size_t)i]; const int n = (int)s.p().inserts.size(), c = s.curChannel(); bool one; const bool clip = hasClipboard(one);
@@ -116,7 +117,7 @@ juce::PopupMenu stripMenu(Session& s, int i, std::function<void()> renameUi) {
 juce::PopupMenu slotMenu(Session& s, int i, int k) {
     if (!valid(s, i) || k < 0 || k >= kSlots) return {}; bool one; hasClipboard(one); const auto place = [&s, i, k](std::string t, int p) { putFx(s, i, k, t, p); };
     if (!used(s, i, k)) { Menu m; m.head("Slot " + juce::String(k + 1)); auto fx = effectMenu(place); for (juce::PopupMenu::MenuItemIterator j(fx); j.next();) m.m.addItem(j.getItem()); if (one) m.sep().item("Einfügen"_u, [&s, i, k] { pasteSlot(s, i, k); }); return m.m; }
-    const auto& f = s.p().inserts[(size_t)i].fx[(size_t)k]; const auto* d = def(f.type); Menu m; m.head(fxName(f.type)).item("Öffnen"_u, [&s, i, k] { openFx(s, i, k); });
+    const auto& f = s.p().inserts[(size_t)i].fx[(size_t)k]; const auto* d = tk::moduleDef(f); Menu m; m.head(vst::moduleName(f)).item("Öffnen"_u, [&s, i, k] { openFx(s, i, k); });
     if (d && !d->presets.empty()) { juce::PopupMenu p; for (size_t n = 0; n < d->presets.size(); n++) p.addItem(str(d->presets[n].name), [&s, i, k, n] { loadPreset(s, i, k, (int)n); }); m.sub("Presets", p); }
     m.sub("Ersetzen durch", effectMenu(place)).item("Eingeschaltet", [&s, i, k] { togglePower(s, i, k); }, true, f.on); juce::PopupMenu am; paramMenu(am, s, fxOnPath(i, f.id)); m.sub("An/Aus automatisieren", am).sep();
     m.item("Nach oben", [&s, i, k] { moveSlot(s, i, k, i, k - 1, false); }, k > 0).item("Nach unten", [&s, i, k] { moveSlot(s, i, k, i, k + 1, false); }, k < kSlots - 1).item("Kopieren", [&s, i, k] { copySlot(s, i, k); });

@@ -2,6 +2,7 @@
 // plus latency compensation: every path into a node is delayed to the latest one.
 #include "tk/engine.h"
 #include "clipvoice.h"
+#include "external_host.h"
 #include <chrono>
 #include <cstdint>
 
@@ -74,11 +75,13 @@ struct Channel {
     std::unique_ptr<Instrument> inst; bool has = false, ghost = false, live = false, silent = true; int from = -1, insert = 0, cut = 0; float pitch = 0;
     Smooth gain, panner; Ramp mute, presence; Queue q; Buf out; float cost = 0 /* ns, smoothed */;
     float base = 1 /* mute gate as the project says */; int soloGate = -1 /* 0 or 1 while a solo decides */;
+    std::shared_ptr<ext::Core> core; ext::Module* ext = nullptr; std::vector<char> automated; /* plug-ins */ int lat = 0; Line comp; int64_t compZero = kForever;
 };
 struct Unit {
     std::unique_ptr<Effect> fx; bool has = false, canSc = false, ran = false; int from = -1, lat = 0, sc = 0;
     Ramp gate /* switch or ~on automation */; bool on() const { return gate.t > 0 || gate.y > 0; }
     Smooth mix; Line dry, scLine; int64_t silentIn = 0, silentOut = 0;
+    std::shared_ptr<ext::Core> core; ext::Module* ext = nullptr; std::vector<char> automated;          // plug-ins
 };
 /** an effect slot; while fade < 1 the leaving unit (ghost) is crossfaded into the current one */
 struct Slot { Unit cur, ghost; Ramp fade; };
@@ -88,6 +91,7 @@ struct Insert {
     Smooth gain, panner, width, eq[3]; Svf f[3]; bool eqOn[3] = {}; Ramp mute;
     Slot slot[kSlots]; std::vector<Edge> in; std::vector<int> channels; std::vector<int> clips;
     Line direct; int64_t directZero = kForever, stripZero = kForever;
+    Line clipLine; int64_t clipZero = kForever; int srcLat = 0;           // clips wait for the latest instrument of the insert
     int latIn = 0, latOut = 0; float lastL = 0, lastR = 0, offL = 0, offR = 0;
     Queue q; Buf out; float cost = 0;
     int xside = 0; Smooth cross; float muteBase = 1; bool inGate = true, forced = false;
@@ -114,9 +118,12 @@ struct Mixer::Impl {
     std::unique_ptr<std::atomic<float>[]> peaks;
     int n = 0, total = 0; int64_t frame = 0, ringFrames = 0, holdFrames = 0; float tempo = 130, masterPitch = 0; double tick = 0; bool sounding = false;
     float zeros[kMaxBlock] = {};
+    std::shared_ptr<ext::Registry> externals; std::vector<const ext::Core*> used;   // instances of this graph
 
     static inline const std::vector<PFx> noFx;
-    Impl(ProjectPtr p, double rate, ThreadPool* tp, bool off, const Impl* base) : project(std::move(p)), sr(rate), pool(tp), offline(off) {
+    Impl(ProjectPtr p, double rate, ThreadPool* tp, bool off, const Impl* base, ext::Registry* reg) : project(std::move(p)), sr(rate), pool(tp), offline(off) {
+        // a registry from outside belongs to the engine, which outlives its mixers
+        externals = reg ? std::shared_ptr<ext::Registry>(std::shared_ptr<void>(), reg) : base ? base->externals : std::make_shared<ext::Registry>(rate, off);
         bank.p = project; const Project& P = *project; tempo = (float)P.tempo; masterPitch = P.masterPitch; xfade = P.xfade;
         ringFrames = (int64_t)(.1 * sr); holdFrames = (int64_t)(.25 * sr); declickDecay = (float)std::exp(-1 / (kDeclick * sr));
         const int ni = std::max<int>(1, (int)P.inserts.size());
@@ -126,10 +133,22 @@ struct Mixer::Impl {
         for (const PAuto& a : P.autos) { if (a.addr.kind == ParamAddr::ChOn && a.addr.a >= 0 && a.addr.a < (int)chFaded.size()) chFaded[(size_t)a.addr.a] = 1; if (a.addr.kind == ParamAddr::InsOn && a.addr.a >= 0 && a.addr.a < ni) insFaded[(size_t)a.addr.a] = 1; }
         buildChannels(base); buildInserts(base); buildClips(base); buildRouting(base); buildDelays();
         if (base) markChanges(*base);
+        markAutomated();
         cmds.resize(kMaxCmds); chJobs.reserve(ch.size()); insJobs.reserve((size_t)ni); order.resize((size_t)ni); levelStart.reserve((size_t)ni + 1); level.resize((size_t)ni);
         sortLevels();
     }
 
+    /** which plug-in parameters a curve drives */
+    void markAutomated() {
+        for (const PAuto& a : project->autos) {
+            std::vector<char>* m = nullptr;
+            if (a.addr.kind == ParamAddr::ChParam && a.addr.a >= 0 && a.addr.a < nch) { if (ch[(size_t)a.addr.a]->core) m = &ch[(size_t)a.addr.a]->automated; }
+            else if (a.addr.kind == ParamAddr::FxParam && a.addr.a >= 0 && a.addr.a < (int)ins.size() && a.addr.b >= 0 && a.addr.b < kSlots) { Unit& x = ins[(size_t)a.addr.a]->slot[a.addr.b].cur; if (x.core) m = &x.automated; }
+            if (!m || a.addr.c < 0) continue;
+            if ((int)m->size() <= a.addr.c) m->resize((size_t)a.addr.c + 1, 0);
+            (*m)[(size_t)a.addr.c] = 1;
+        }
+    }
     void smooth(Smooth& s, float value) const { s.time(kGlide, sr); s.snap(value); }
     int frames(double seconds) const { return (int)(seconds * sr); }
 
@@ -141,15 +160,16 @@ struct Mixer::Impl {
             x->insert = c.insert >= 0 && c.insert < (int)ins.size() ? c.insert : 0; x->cut = c.cut; x->pitch = c.pitch;
             const float heard = (anySolo ? c.solo : !c.mute) ? 1.f : 0.f; x->mute.init(heard, heard, frames(kMute)); x->presence.init(1, 1, frames(kFadeIn)); x->base = heard; if (anySolo) x->soloGate = c.solo;
             smooth(x->gain, volToGain(c.vol)); smooth(x->panner, c.pan);
+            if (isExternal(c.type)) { x->core = externals->acquire(c.id, c.type, false, c.ext, c.data, used); used.push_back(x->core.get()); }
             for (size_t o = 0; base && o < taken.size(); o++) {
                 const PChannel& was = base->project->channels[o];
-                if (!taken[o] && was.id == c.id && was.type == c.type && base->ch[o]->has && sameData(*base->project, P, was.data, c.data)) { taken[o] = 1; x->from = (int)o; x->has = true; break; }
+                if (!taken[o] && was.id == c.id && was.type == c.type && base->ch[o]->has && (x->core ? base->ch[o]->core == x->core : sameData(*base->project, P, was.data, c.data))) { taken[o] = 1; x->from = (int)o; x->has = true; break; }
             }
             if (x->from < 0) {
-                x->inst = detail::instrumentFactory(c.type);
+                x->inst = x->core ? ext::wrapInstrument(x->core, x->ext, offline) : detail::instrumentFactory(c.type);
                 if (x->inst) {
                     x->has = true;
-                    Instrument& in = *x->inst; in.setPitch(c.pitch + masterPitch);   // set before prepare so that it does not glide
+                    Instrument& in = *x->inst; in.setOffline(offline); in.setPitch(c.pitch + masterPitch);   // set before prepare so that it does not glide
                     in.prepare(sr); in.setTempo(tempo); in.setData(c.data.empty() ? std::string_view("{}") : std::string_view(c.data), bank);
                     for (size_t k = 0; k < std::min(c.params.size(), in.def.params.size()); k++) in.setParam((int)k, c.params[k], true);
                     in.setPitch(c.pitch + masterPitch);
@@ -157,12 +177,13 @@ struct Mixer::Impl {
                     if (base) { x->presence.init(0, 1, frames(kFadeIn)); isFresh = changes = true; }
                 }
             }
+            if (x->core) x->lat = ext::latency(*x->core);
             x->live = x->has && (!offline || heard > 0 || chFaded[ch.size()]);
             ch.push_back(std::move(x));
         }
         // what left stays for a moment to fade out
         for (size_t o = 0; o < taken.size(); o++) if (!taken[o] && base->ch[o]->has) {
-            auto x = std::make_unique<Channel>(); x->from = (int)o; x->has = x->ghost = x->live = true; x->insert = std::min(base->ch[o]->insert, (int)ins.size() - 1);
+            auto x = std::make_unique<Channel>(); x->from = (int)o; x->has = x->ghost = x->live = true; x->core = base->ch[o]->core; if (x->core) x->lat = ext::latency(*x->core); x->insert = std::min(base->ch[o]->insert, (int)ins.size() - 1);
             smooth(x->gain, 0); smooth(x->panner, 0); x->mute.init(1, 1, frames(kMute)); x->presence.init(1, 0, frames(kFadeIn)); changes = true;
             ch.push_back(std::move(x));
         }
@@ -182,13 +203,14 @@ struct Mixer::Impl {
             for (size_t j = 0; j < std::min<size_t>(kSlots, m.fx.size()); j++) {
                 const PFx& f = m.fx[j]; if (f.type.empty()) continue;
                 Unit& x = s.slot[j].cur; const float g = f.on ? 1.f : 0.f; x.gate.init(g, g, frames(kMute)); smooth(x.mix, f.mix);
+                if (isExternal(f.type)) { x.core = externals->acquire(f.id, f.type, true, f.ext, f.data, used); used.push_back(x.core.get()); }
                 const auto& bfx = base && i < base->project->inserts.size() ? base->project->inserts[i].fx : noFx;
                 for (size_t k = 0; k < std::min<size_t>(kSlots, bfx.size()); k++) {
                     const Unit& was = base->ins[i]->slot[k].cur;
-                    if (!taken[k] && was.has && bfx[k].id == f.id && bfx[k].type == f.type && sameData(*base->project, P, bfx[k].data, f.data)) { taken[k] = true; x.from = (int)k; x.has = true; x.canSc = was.canSc; x.lat = was.lat; x.sc = scParam(f, x.canSc); break; }
+                    if (!taken[k] && was.has && bfx[k].id == f.id && bfx[k].type == f.type && (x.core ? was.core == x.core : sameData(*base->project, P, bfx[k].data, f.data))) { taken[k] = true; x.from = (int)k; x.has = true; x.canSc = was.canSc; x.lat = x.core ? ext::latency(*x.core) : was.lat; x.sc = scParam(f, x.canSc); break; }
                 }
                 if (x.from >= 0) continue;
-                x.fx = detail::effectFactory(f.type); if (!x.fx) continue;
+                x.fx = x.core ? ext::wrapEffect(x.core, x.ext, offline) : detail::effectFactory(f.type); if (!x.fx) continue;
                 Effect& e = *x.fx; e.setOffline(offline); e.prepare(sr); e.setData(f.data.empty() ? std::string_view("{}") : std::string_view(f.data), bank);
                 // an effect whose latency depends on a parameter is told the highest automated value first, so that switching up does not move the signal
                 for (const PAuto& a : P.autos) if (a.addr.kind == ParamAddr::FxParam && a.addr.a == (int)i && a.addr.b == (int)j && a.addr.c < (int)e.def.params.size() && !a.pts.empty()) {
@@ -203,14 +225,14 @@ struct Mixer::Impl {
             if (!base) continue;
             for (int k = 0; k < kSlots; k++) if (!taken[k] && base->ins[i]->slot[k].cur.has) {
                 const Unit& was = base->ins[i]->slot[k].cur; Unit& g2 = s.slot[k].ghost;
-                g2.from = k; g2.has = true; g2.canSc = was.canSc; g2.lat = was.lat; g2.sc = scParam(base->project->inserts[i].fx[(size_t)k], g2.canSc); smooth(g2.mix, 0);
+                g2.from = k; g2.has = true; g2.canSc = was.canSc; g2.core = was.core; g2.lat = g2.core ? ext::latency(*g2.core) : was.lat; g2.sc = scParam(base->project->inserts[i].fx[(size_t)k], g2.canSc); smooth(g2.mix, 0);
                 s.slot[k].fade.init(0, 1, frames(kFadeIn)); changes = true;
             }
         }
     }
     /** which insert the parameter "sc" of an effect taken over from the project names */
     static int scParam(const PFx& f, bool canSc) {
-        if (!canSc) return 0; const auto d = Defs::get().effects.find(f.type); int k = d == Defs::get().effects.end() ? -1 : d->second.index("sc");
+        if (!canSc) return 0; const ModuleDef* d = moduleDef(f); int k = d ? d->index("sc") : -1;
         if (k < 0) k = 0;                                              // modules that are not in the definitions have sc first
         return (size_t)k < f.params.size() ? (int)std::lround(f.params[(size_t)k]) : 0;
     }
@@ -327,12 +349,20 @@ struct Mixer::Impl {
     void buildDelays() {
         const int ni = (int)ins.size(); int sum = 0; for (auto& s : ins) for (auto& x : s->slot) sum += x.cur.lat + x.ghost.lat;
         order.resize((size_t)ni); level.resize((size_t)ni); levelStart.reserve((size_t)ni + 1); sortLevels();
+        // instruments with latency: everything else that enters the same insert waits for the latest one
+        int latest = 0;
+        for (auto& s : ins) {
+            s->srcLat = 0; for (int c : s->channels) s->srcLat = std::max(s->srcLat, ch[(size_t)c]->lat);
+            for (int c : s->channels) { Channel& x = *ch[(size_t)c]; const int d = s->srcLat - x.lat; x.comp.prepare(d, d); }
+            s->clipLine.prepare(s->srcLat, s->srcLat); latest = std::max(latest, s->srcLat);
+        }
+        sum += latest;
         for (int i : order) {
             Insert& s = *ins[(size_t)i];
-            int lin = 0; for (const Edge& e : s.in) if (!e.ghost) lin = std::max(lin, ins[(size_t)e.src]->latOut);
+            int lin = s.srcLat; for (const Edge& e : s.in) if (!e.ghost) lin = std::max(lin, ins[(size_t)e.src]->latOut);
             int before = 0; for (const Slot& x : s.slot) { if (x.cur.sc > 0 && x.cur.has) lin = std::max(lin, ins[(size_t)x.cur.sc]->latOut - before); before += x.cur.lat; }
             s.latIn = lin; s.latOut = lin + before;
-            s.direct.prepare(lin, lin);
+            s.direct.prepare(lin - s.srcLat, lin - s.srcLat);
             for (Edge& e : s.in) { const int d = std::max(0, lin - ins[(size_t)e.src]->latOut); e.line.prepare(d, d); }
             before = 0;
             for (Slot& x : s.slot) {
@@ -362,9 +392,9 @@ struct Mixer::Impl {
         const bool newPitch = B.masterPitch != A.masterPitch; if (newPitch) masterPitch = B.masterPitch;
         for (size_t c = 0; c < ch.size(); c++) {
             Channel& x = *ch[c];
-            if (x.from < 0) { if (x.inst) { if (tempo != (float)B.tempo) x.inst->setTempo(tempo); if (masterPitch != B.masterPitch) x.inst->setPitch(x.pitch + masterPitch); } continue; }
+            if (x.from < 0) { if (x.ext) x.inst->transport(rolling, tick); if (x.inst) { if (tempo != (float)B.tempo) x.inst->setTempo(tempo); if (masterPitch != B.masterPitch) x.inst->setPitch(x.pitch + masterPitch); } continue; }
             Channel& y = *o.ch[(size_t)x.from];
-            x.inst = std::move(y.inst); x.cost = y.cost; x.silent = y.silent; x.mute.y = y.mute.y; if (x.ghost) x.mute.t = x.mute.y; else if (x.base == y.base) x.mute.t = y.mute.t; x.presence.y = y.presence.y;
+            x.inst = std::move(y.inst); x.ext = y.ext; x.comp.take(y.comp); x.compZero = y.compZero; x.cost = y.cost; x.silent = y.silent; x.mute.y = y.mute.y; if (x.ghost) x.mute.t = x.mute.y; else if (x.base == y.base) x.mute.t = y.mute.t; x.presence.y = y.presence.y;
             const float wantGain = x.gain.t, wantPan = x.panner.t; x.gain = y.gain; x.panner = y.panner; x.pitch = y.pitch;
             if (x.ghost) continue;
             const PChannel& n = B.channels[c]; const PChannel& was = A.channels[(size_t)x.from];
@@ -387,7 +417,17 @@ struct Mixer::Impl {
         for (size_t k = 0; k < ins.size() * 2; k++) peaks[k].store(o.peaks[k].load(std::memory_order_relaxed), std::memory_order_relaxed);
         if ((float)B.tempo != (float)A.tempo) allTempo((float)B.tempo);
         transFrames = changes ? frames(kFadeIn) + 1 : 0;
+        claim();
+        for (int c = 0; c < nch; c++) if (ch[(size_t)c]->ext) ch[(size_t)c]->ext->revert(B.channels[(size_t)c].params, ch[(size_t)c]->automated);
+        for (size_t i = 0; i < std::min(ins.size(), B.inserts.size()); i++) for (size_t j = 0; j < std::min<size_t>(kSlots, B.inserts[i].fx.size()); j++) {
+            Unit& x = ins[i]->slot[j].cur; if (x.ext) x.ext->revert(B.inserts[i].fx[j].params, x.automated);
+        }
     }
+    void claim() {
+        for (auto& c : ch) if (c->ext && !c->ghost) c->ext->claim();
+        for (auto& s : ins) for (Slot& x : s->slot) if (x.cur.ext) x.cur.ext->claim();
+    }
+    ExternalPosition where(int at) const { return { rolling, rolling ? clock.tick(frame + at) : tick, (double)tempo, frame + at, project->sigN, project->sigD }; }
     void adoptInsert(size_t i, Impl& o) {
         Insert& s = *ins[i]; Insert& p = *o.ins[i];
         const bool named = i < project->inserts.size() && i < o.project->inserts.size();
@@ -403,7 +443,7 @@ struct Mixer::Impl {
             const float now[3] = { n.eqL, n.eqM, n.eqH }, old[3] = { was.eqL, was.eqM, was.eqH };
             for (int k = 0; k < 3; k++) if (now[k] != old[k]) { ParamAddr a; a.kind = (ParamAddr::Kind)(ParamAddr::InsEqL + k); insertParam(s, a, eq[k]); }
         }
-        s.cost = p.cost; s.direct.take(p.direct); s.directZero = p.directZero; s.stripZero = p.stripZero; s.silent = p.silent;
+        s.cost = p.cost; s.direct.take(p.direct); s.clipLine.take(p.clipLine); s.clipZero = p.clipZero; s.directZero = p.directZero; s.stripZero = p.stripZero; s.silent = p.silent;
         s.lastL = p.lastL; s.lastR = p.lastR; s.offL = p.offL; s.offR = p.offR;
         for (Edge& e : s.in) for (Edge& was : p.in) {
             if (was.src != e.src) continue;
@@ -420,7 +460,7 @@ struct Mixer::Impl {
                 if (!u->has) continue;
                 if (u->from < 0) { if (tempo != (float)project->tempo) u->fx->setTempo(tempo); u->fx->transport(rolling, tick); continue; }
                 Unit& y = p.slot[u->from].cur; const Smooth mix = y.mix;
-                u->fx = std::move(y.fx); u->silentIn = y.silentIn; u->silentOut = y.silentOut; u->dry.take(y.dry); u->scLine.take(y.scLine);
+                u->fx = std::move(y.fx); u->ext = y.ext; u->silentIn = y.silentIn; u->silentOut = y.silentOut; u->dry.take(y.dry); u->scLine.take(y.scLine);
                 const float want = u->mix.t; u->mix = mix;
                 if (u == &slot.ghost) { u->gate = y.gate; continue; }
                 const PFx& n = project->inserts[i].fx[(size_t)j]; const PFx& was = o.project->inserts[i].fx[(size_t)u->from];
@@ -518,7 +558,7 @@ struct Mixer::Impl {
                     const double bpm = std::round((double)e.value * 100) / 100; double t = clock.tick(frame + at); if (std::abs(t - std::round(t / 6) * 6) < .05) t = std::round(t / 6) * 6;
                     clock.set(frame + at, t, 60 / (bpm * kPPQ)); broadcast(&e, Op::Tempo, at); break;
                 }
-                case Event::Transport: clock.set(frame + at, e.tick, clock.at(frame + at).spt); tick = e.tick; rolling = e.playing; for (auto& s : ins) post(s->q, &e, Op::Transport, at); break;
+                case Event::Transport: clock.set(frame + at, e.tick, clock.at(frame + at).spt); tick = e.tick; rolling = e.playing; for (auto& s : ins) post(s->q, &e, Op::Transport, at); for (auto& c : ch) if (c->ext && c->live) post(c->q, &e, Op::Transport, at); break;
                 case Event::ClipStart: case Event::ClipStop: {
                     if (e.type == Event::ClipStart) clock.set(frame + at, e.clipTick, e.secPerTick);
                     if (e.clip < 0 || e.clip >= (int)clipSlot.size() || clipSlot[(size_t)e.clip] < 0) break;
@@ -544,6 +584,7 @@ struct Mixer::Impl {
             case Op::Slide: c.inst->slide(e.note.key + e.note.fine / 100, e.seconds); break;
             case Op::Kill: c.inst->kill(-1); break;
             case Op::Tempo: c.inst->setTempo(e.value); break;
+            case Op::Transport: c.inst->transport(e.playing, e.tick); break;
             case Op::Param: channelParam(c, project->autos[(size_t)e.autoIndex].addr, e.value); if (frame + m.offset == 0) c.mute.y = c.mute.t; break;   // the song starts there
             default: break;
         }
@@ -555,10 +596,17 @@ struct Mixer::Impl {
             while (next >= 0 && cmds[(size_t)next].offset <= at) { apply(c, cmds[(size_t)next]); started |= cmds[(size_t)next].op == Op::NoteOn; next = cmds[(size_t)next].next; }
             const int end = next >= 0 ? cmds[(size_t)next].offset : n, m = end - at;
             if (started || c.inst->active()) {
+                if (c.ext) c.ext->position(where(at));
                 c.inst->render(b.l + at, b.r + at, m); scrub(b.l + at, b.r + at, m); c.silent = false;
                 pan(c.panner, b.l + at, b.r + at, m); scale(c.gain, b.l + at, b.r + at, b.l + at, b.r + at, m); c.mute.apply(b.l + at, b.r + at, m); c.presence.apply(b.l + at, b.r + at, m);
             } else { c.panner.skip(m); c.gain.skip(m); c.mute.y = c.mute.t; c.presence.skip(m); }
             at = end;
+        }
+        if (c.comp.d > 0) {
+            const bool flushed = c.silent && c.compZero >= c.comp.d;
+            c.compZero = c.silent ? std::min(c.compZero + n, kForever) : 0;
+            if (!flushed) c.comp.run(b.l, b.r, n);
+            c.silent = flushed;
         }
     }
 
@@ -581,7 +629,7 @@ struct Mixer::Impl {
         for (int i = s.q.head; i >= 0; i = cmds[(size_t)i].next) if (cmds[(size_t)i].op == Op::ClipStart) return false;
         for (int c : s.clips) if (clips[(size_t)c].sounding()) return false;
         for (int c : s.channels) if (!ch[(size_t)c]->silent) return false;
-        if (s.directZero < s.direct.d || s.stripZero < ringFrames || s.declick || s.offL != 0 || s.offR != 0 || !s.mute.done()) return false;
+        if (s.directZero < s.direct.d || s.clipZero < s.clipLine.d || s.stripZero < ringFrames || s.declick || s.offL != 0 || s.offR != 0 || !s.mute.done()) return false;
         for (const Edge& e : s.in) if (!ins[(size_t)e.src]->silent || e.zeroRun < e.line.d) return false;
         for (const Slot& t : s.slot) {
             if (!t.fade.done()) return false;
@@ -615,6 +663,7 @@ struct Mixer::Impl {
 
     void effect(Unit& x, float* l, float* r, int m, const float* sl, const float* sr_) {
         x.ran = false;
+        if (x.core && ext::failed(*x.core)) x.gate.t = 0;          // a broken plug-in: fade to the dry (delayed) path
         const bool quiet = peakOf(l, r, m) < kSilent;
         x.silentIn = quiet ? std::min(x.silentIn + m, kForever) : 0;
         if (!x.on()) { settle(x.mix); x.dry.run(l, r, m); return; }
@@ -631,6 +680,7 @@ struct Mixer::Impl {
 
     /** an effect with its sidechain input */
     void unit(Unit& x, float* l, float* r, int at, int m) {
+        if (x.ext) x.ext->position(where(at));
         if (x.sc <= 0) { effect(x, l, r, m, nullptr, nullptr); return; }
         const Insert& from = *ins[(size_t)x.sc]; Buf sc;
         if (from.silent) zero(sc.l, sc.r, m); else copy(sc.l, sc.r, from.out.l + at, from.out.r + at, m);
@@ -663,7 +713,7 @@ struct Mixer::Impl {
         for (Edge& e : s.in) { settle(e.gain); e.zeroRun = std::min(e.zeroRun + n, kForever); }
         s.mute.y = s.mute.t; settle(s.cross); s.lastL = s.lastR = 0;
         for (Slot& t : s.slot) { t.fade.y = t.fade.t; Unit& x = t.cur; if (x.fx) { x.ran = false; x.gate.y = x.gate.t; settle(x.mix); x.silentIn = std::min(x.silentIn + n, kForever); } }
-        s.directZero = std::min(s.directZero + n, kForever); s.stripZero = std::min(s.stripZero + n, kForever);
+        s.clipZero = std::min(s.clipZero + n, kForever); s.directZero = std::min(s.directZero + n, kForever); s.stripZero = std::min(s.stripZero + n, kForever);
     }
 
     void runInsert(int i) {
@@ -677,7 +727,12 @@ struct Mixer::Impl {
             const int end = next >= 0 ? cmds[(size_t)next].offset : n, m = end - at;
             float* l = s.out.l + at; float* r = s.out.r + at;
             bool live = fed;
-            for (int c : s.clips) if (clips[(size_t)c].sounding()) { clips[(size_t)c].render(direct.l + at, direct.r + at, m, frame + at, clock); live = true; }
+            if (s.clipLine.d > 0) {
+                Buf t; zero(t.l, t.r, m); bool any = false;
+                for (int c : s.clips) if (clips[(size_t)c].sounding()) { clips[(size_t)c].render(t.l, t.r, m, frame + at, clock); any = true; }
+                if (any || s.clipZero < s.clipLine.d) { s.clipLine.run(t.l, t.r, m); add(direct.l + at, direct.r + at, t.l, t.r, m); live = true; }
+                s.clipZero = any ? 0 : std::min(s.clipZero + m, kForever);
+            } else for (int c : s.clips) if (clips[(size_t)c].sounding()) { clips[(size_t)c].render(direct.l + at, direct.r + at, m, frame + at, clock); live = true; }
             s.directZero = live ? 0 : std::min(s.directZero + m, kForever);
             copy(l, r, direct.l + at, direct.r + at, m); s.direct.run(l, r, m);
             for (Edge& e : s.in) {
@@ -725,7 +780,7 @@ struct Mixer::Impl {
         chJobs.clear();
         for (size_t c = 0; c < ch.size(); c++) {
             Channel& x = *ch[c];
-            if (x.live && !(x.ghost && x.presence.done()) && (!x.q.empty() || x.inst->active())) chJobs.push_back((int)c); else { x.silent = true; x.mute.y = x.mute.t; }
+            if (x.live && !(x.ghost && x.presence.done()) && (!x.q.empty() || x.inst->active() || x.compZero < x.comp.d)) chJobs.push_back((int)c); else { x.silent = true; x.mute.y = x.mute.t; }
         }
         parallel(chJobs, [&](int c) { return ch[(size_t)c]->cost; }, channelJob);
         for (size_t lv = 0; lv + 1 < levelStart.size(); lv++) {
@@ -748,8 +803,18 @@ struct Mixer::Impl {
     }
 };
 
-Mixer::Mixer(ProjectPtr p, double sr, ThreadPool* pool, bool offline, const Mixer* base)
-    : i(std::make_unique<Impl>(p, sr, pool, offline, base && canAdopt(*base->i->project, *p) ? base->i.get() : nullptr)) { i->markNeeded(); }
+Mixer::Mixer(ProjectPtr p, double sr, ThreadPool* pool, bool offline, const Mixer* base, ext::Registry* external)
+    : i(std::make_unique<Impl>(p, sr, pool, offline, base && canAdopt(*base->i->project, *p) ? base->i.get() : nullptr, external)) { i->markNeeded(); }
+void Mixer::claim() { i->claim(); }
+std::vector<std::string> Mixer::warnings() const {
+    std::vector<std::string> out;
+    auto check = [&](const std::shared_ptr<ext::Core>& c) {
+        if (c && (ext::missing(*c) || ext::failed(*c))) out.push_back("Plug-in „" + ext::name(*c) + (ext::missing(*c) ? "“ fehlt." : "“ wurde überbrückt."));
+    };
+    for (auto& c : i->ch) if (!c->ghost) check(c->core);
+    for (auto& s : i->ins) for (const Slot& x : s->slot) check(x.cur.core);
+    return out;
+}
 bool Mixer::canAdopt(const Project& a, const Project& b) { return a.inserts.size() == b.inserts.size(); }
 void Mixer::adopt(Mixer& base) { i->adopt(*base.i); }
 bool Mixer::busy() const { return i->transFrames > 0; }

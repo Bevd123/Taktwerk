@@ -6,7 +6,9 @@ namespace tk {
 /** unique within the process; identifies notes and clips across edits. 0 = none */
 int64_t newUid();
 struct PNote { double t, d; float key, vel, pan, fine; bool slide, mute; bool step = false; /* set by the step sequencer */ int64_t uid = 0; bool operator==(const PNote&) const = default; };             // ticks
-struct PChannel { std::string id, name, type, data; float vol, pan, pitch; bool mute, solo; int insert, cut; int arpMode, arpRate, arpOct; float arpGate; int echoN; float echoTime, echoFb; int echoPitch; std::vector<float> params; /* in ModuleDef order */ std::string color; bool operator==(const PChannel&) const = default; };
+/** external modules (tk/external.h): the definition that the params vector follows. Null for built-in modules */
+struct PExt { std::shared_ptr<const ModuleDef> def; bool missing = false; bool operator==(const PExt&) const; };
+struct PChannel { std::string id, name, type, data; float vol, pan, pitch; bool mute, solo; int insert, cut; int arpMode, arpRate, arpOct; float arpGate; int echoN; float echoTime, echoFb; int echoPitch; std::vector<float> params; /* in ModuleDef order */ std::string color; PExt ext; bool operator==(const PChannel&) const = default; };
 struct PPattern { std::string id, name; double len; /* 0 = automatic */ std::vector<std::vector<PNote>> notes; /* per channel index, sorted by t */ std::string color; bool operator==(const PPattern&) const = default; };
 struct PAutoPoint { double t; float v, c; bool hold, smooth; bool operator==(const PAutoPoint&) const = default; };
 /** curve that belongs to an audio clip and moves with it. param: see clipParams() in tk/cliptime.h; t in ticks from the clip start, v 0..1 in the range of the parameter */
@@ -29,10 +31,12 @@ struct ParamAddr {                                                              
     ParamDef def;                                                                        // range for normalised automation values
     bool operator==(const ParamAddr& o) const { return kind == o.kind && a == o.a && b == o.b && c == o.c; }
 };
-struct PAuto { std::string id, name, target; ParamAddr addr; double len; std::vector<PAutoPoint> pts; float value(double tick) const; /* 0..1, autoValue() of autocurve.js */ std::string color; bool operator==(const PAuto&) const = default; };
+struct PAuto { std::string id, name, target; ParamAddr addr; double len; std::vector<PAutoPoint> pts; float value(double tick) const; /* 0..1, autoValue() of autocurve.js */ std::string color;
+    bool fine = false; /* played at every tick instead of every 6th, as drawn or recorded; new curves are fine, old files keep their sound. Tempo, swing, arp and echo stay on 6 ticks */
+    bool operator==(const PAuto&) const = default; };
 struct PTrack { bool mute = false, solo = false; std::string id, name, color; float height = 1; bool operator==(const PTrack&) const = default; };
 struct PMarker { double t = 0; std::string name; bool operator==(const PMarker&) const = default; };
-struct PFx { std::string id, type, data; bool on; float mix; std::vector<float> params; bool operator==(const PFx&) const = default; };
+struct PFx { std::string id, type, data; bool on; float mix; std::vector<float> params; PExt ext; bool operator==(const PFx&) const = default; };
 struct PInsert { std::string name; float vol, pan, width, eqL, eqM, eqH; bool mute, solo; std::vector<PFx> fx; /* 8 slots, empty type = free */ std::map<int, float> sends; std::string color; int xside = 0; /* crossfader: 0 none, 1 = A, 2 = B */ bool operator==(const PInsert&) const = default; };
 /** what could not be read from a damaged archive (tk/archive.h), one German sentence each. Empty: everything is there */
 struct LoadReport { std::vector<std::string> lost; };

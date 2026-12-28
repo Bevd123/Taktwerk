@@ -1,4 +1,5 @@
 #include "Mixer.h"
+#include "../vst/Ui.h"
 namespace ui::mix {
 namespace {
 juce::Colour bandColour(int k) { return hex(tk::ops::kPalette[k == 0 ? 0 : k == 1 ? 3 : 5]); }
@@ -14,7 +15,7 @@ struct Pane::Row : juce::Component, juce::DragAndDropTarget, juce::SettableToolt
     void sync(int i) {
         ins = i; const auto& v = pane.s.p().inserts[(size_t)i].fx; const tk::PFx* f = k < (int)v.size() && !v[(size_t)k].type.empty() ? &v[(size_t)k] : nullptr;
         onp = f ? fxOnPath(i, f->id) : std::string();
-        const std::string nid = f ? f->id : std::string(); const bool non = f && pane.s.shown(onp) >= .5f; const auto* d = f ? pane.s.effect(f->type) : nullptr; const auto nn = f ? (d ? str(d->name) : str(f->type) + " (fehlt)") : juce::String("Leer");
+        const std::string nid = f ? f->id : std::string(); const bool non = f && pane.s.shown(onp) >= .5f; const auto nn = f ? vst::moduleName(*f) : juce::String("Leer");
         const auto path = f ? "mx/" + std::to_string(i) + "/fx/" + f->id + "/~mix" : std::string();
         if (!f) mix.reset(); else if (!mix || mix->path() != path) { mix = std::make_unique<Knob>(pane.s, path, ""); addAndMakeVisible(*mix); resized(); } else mix->refresh();
         if (nid == id && non == on && nn == name && used == (f != nullptr)) return; id = nid; on = non; name = nn; used = f != nullptr; power.setVisible(used); power.set(on); setTooltip(used ? "Öffnen (ziehen zum Verschieben)"_u : "Effekt wählen"_u); repaint();

@@ -6,10 +6,12 @@
 #include <juce_audio_utils/juce_audio_utils.h>
 #include <juce_gui_extra/juce_gui_extra.h>
 #include <memory>
+#include <set>
 #include "tk/engine.h"
 #include "tk/ops.h"
 
 namespace ui {
+class Recorder;
 juce::String str(const std::string& utf8); std::string utf8(const juce::String&);
 inline juce::String operator""_u(const char* s, size_t n) { return juce::String::fromUTF8(s, (int)n); }   // "Öffnen"_u: use it for every literal with umlauts
 
@@ -45,12 +47,21 @@ public:
         void add(uint32_t what, const std::function<void(tk::Project&)>&);                                      // change on top of the last step: painting
         void cancel(); const tk::Project& start() const { return *begin; }
     bool done() const { return over; }                                                                      // committed by another edit, or cancelled
+    bool silent = false; /* only values ridden while recording: no undo step of its own */
     private: friend class Session; void commit(); Gesture(Session&, juce::String); Session& s; juce::String label; tk::ProjectPtr begin; uint32_t touched = 0; bool over = false;
     };
     std::unique_ptr<Gesture> gesture(const juce::String& label);
-    tk::ProjectPtr settled() const { return active ? active->begin : cur; }                                 // without an open preview or drag: what may be saved
+    tk::ProjectPtr settled() const { return clean(active ? active->begin : cur); }                          // without an open preview, drag or recording aid: what may be saved
+    std::function<void(tk::Project&)> unrecorded;                                                              // while recording: takes out what only the running take put in
+    tk::ProjectPtr clean(const tk::ProjectPtr& p) const { if (!unrecorded) return p; auto n = std::make_shared<tk::Project>(*p); unrecorded(*n); return *n == *p ? p : tk::ProjectPtr(n); }
     /** results of background work about things already in the project (song analysis): no undo step of its own, every remembered state gets it too. f must do nothing where it does not apply */
     void amend(uint32_t what, const std::function<void(tk::Project&)>& f);
+    /** a change that is heard and seen at once but makes no undo step (recording: the take becomes one step at the end) */
+    void quiet(uint32_t what, const std::function<void(tk::Project&)>&);
+    std::function<bool(const std::string& path, float value)> ride;                                             // set while recording automation; true: it took the change
+    std::set<std::string> ridden;                                                                              // parameters held by the hand: their old curve is not shown
+    bool locked = false;                                                                                       // recording: no undo, redo
+    Recorder* recorder = nullptr;
     void undo(); void redo();   // while a gesture is open, undo cancels it instead
     juce::String undoLabel() const, redoLabel() const; bool dirty() const { return cur != saved; } int document() const { return docs; } /* counts opened projects */ void markSaved(tk::ProjectPtr p, const juce::File& f, int doc) { if (doc != docs) return; saved = std::move(p); path = f; notify(State); }   // after saving a snapshot in the background
 
@@ -70,9 +81,13 @@ public:
     const tk::PClip* clip(int64_t uid) const; const tk::ModuleDef* instrument(const std::string& type) const; const tk::ModuleDef* effect(const std::string& type) const;
 
     // transport and audio
-    void setEngine(std::unique_ptr<tk::Engine>); tk::Engine* engine() const { return eng.get(); }
+    void setEngine(std::unique_ptr<tk::Engine>); /* what running plug-ins know goes into the project first */ tk::Engine* engine() const { return eng.get(); }
+    std::shared_ptr<tk::Engine> engineRef() const { return eng; }                                             // an export holds the engine it borrows plug-ins from
+    void prepareTransport();                                                                                  // what play() does before the transport starts (also before a count-in)
+    void reportRender(const std::vector<std::string>& warnings);                                              // Audio::warnings of an export or bounce, shown to the user
     void play(); void stop(); void toggle() { playing() ? stop() : play(); } bool playing() const; void seek(double tick); double tick() const; void setSong(bool);
     void noteOn(const std::string& channel, float key, float vel = .8f); void noteOff(const std::string& channel, float key); void allNotesOff();   // audition
+    std::function<void(int64_t clip)> renderClip;                                                            // "Clip rendern" in the background; set by the main window
     std::function<void(tk::SamplePtr)> previewSample; std::function<void()> stopPreview;
 
     // set by the main window
@@ -81,7 +96,7 @@ public:
     void flush();                                                                                              // hand the current snapshot to the engine now
 private:
     void set(tk::ProjectPtr, uint32_t what); void notify(uint32_t what); void timerCallback() override; void fixState();
-    tk::ProjectPtr cur, saved; std::vector<std::pair<juce::String, tk::ProjectPtr>> undos, redos; juce::File path; juce::ListenerList<Listener> listeners; std::unique_ptr<tk::Engine> eng; bool stale = false; juce::uint32 flushed = 0; int sentMode = -1, docs = 0; Gesture* active = nullptr;
+    tk::ProjectPtr cur, saved; std::vector<std::pair<juce::String, tk::ProjectPtr>> undos, redos; juce::File path; juce::ListenerList<Listener> listeners; std::shared_ptr<tk::Engine> eng; bool stale = false; juce::uint32 flushed = 0; int sentMode = -1, docs = 0; Gesture* active = nullptr;
     std::map<std::string, std::pair<tk::SamplePtr, std::shared_ptr<const Peaks>>> peakCache; std::map<std::pair<std::string, int>, int64_t> held; int64_t liveId = 1;
 };
 } // namespace ui
