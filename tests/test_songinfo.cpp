@@ -91,3 +91,27 @@ TEST_CASE("songinfo: progress, cancel, correcting by hand, silence") {
     Sample none; none.ch[0].assign(44100 * 10, 0.f); const PSong e = st::analyseSong(none); CHECK(e.bpm == 0); CHECK(e.root == -1);
     CHECK(st::analyseSong(Sample {}).bpm == 0);
 }
+
+TEST_CASE("songinfo: plain steady songs are right and sure of their beat grid") {
+    // click per beat, kick per beat, kick and offbeat hat, four to the floor with clap on 2 and 4, a breakbeat
+    const char* const kinds[] = { "click", "kick", "kick+offbeat hat", "house", "breakbeat" };
+    for (int kind = 0; kind < 5; kind++) for (double bpm : { 70.0, 95.0, 124.0, 128.0, 140.0, 174.0 }) {
+        Sample s; s.sampleRate = 44100; const double beat = 60 / bpm; const int beats = (int)(32 * bpm / 120) / 4 * 4; s.ch[0].assign((size_t)(beats * beat * 44100), 0.f); uint32_t z = 3;
+        auto noise = [&] { z = z * 1664525u + 1013904223u; return (float)((int)(z >> 16) - 32768) / 32768.f; };
+        auto add = [&](double at, double dur, float amp, auto f) { const long a = (long)std::floor(at * beat * 44100 + .5); for (long i = 0; i < (long)(dur * 44100); i++) if (a + i < (long)s.ch[0].size()) s.ch[0][(size_t)(a + i)] += amp * f(i / 44100.0); };
+        auto kick = [](double u) { return (float)(std::sin(kTau * (48 * u + 2.5 * (1 - std::exp(-u * 35)))) * std::exp(-u * 16)); };
+        auto hat = [&](double u) { return noise() * (float)std::exp(-u * 120); };
+        auto snare = [&](double u) { return (float)((noise() * .8 + .5 * std::sin(kTau * 190 * u)) * std::exp(-u * 25)); };
+        for (int b = 0; b < beats; b++) {
+            if (kind == 0) add(b, .08, .5f, [](double u) { return (float)(std::sin(kTau * 1000 * u) * std::exp(-u * 50)); });
+            if (kind >= 1 && kind <= 3) add(b, .2, .6f, kick);
+            if (kind == 2 || kind == 3) add(b + .5, .04, .2f, hat);
+            if (kind == 3 && b % 2) add(b, .15, .35f, snare);
+            if (kind == 4) { const int q = b % 4; if (q == 0) { add(b, .2, .6f, kick); add(b + .75, .2, .4f, kick); } if (q == 2) add(b + .5, .2, .55f, kick); if (q % 2) add(b, .18, .45f, snare); add(b, .04, .15f, hat); add(b + .5, .04, .1f, hat); }
+        }
+        const PSong g = st::analyseSong(s); std::vector<double> truth; for (int b = 1; b + 1 < beats; b++) truth.push_back(b * beat);
+        std::printf("  %-16s %3.0f: bpm %8.3f first %.4f gridSure %.2f, worst %.1f ms\n", kinds[kind], bpm, g.bpm, g.first, g.gridSure, g.bpm > 0 ? 1000 * worst(g, truth) : -1);
+        INFO(kinds[kind] << " " << bpm); CHECK(std::abs(g.bpm - bpm) < .1); CHECK(worst(g, truth) < .02); CHECK(g.gridSure >= .8f);
+    }
+    Sample flat; flat.ch[0].assign(441000, .25f); CHECK(st::analyseSong(flat).bpm == 0); CHECK(st::detectBpm(flat) == 0);
+}

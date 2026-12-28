@@ -13,7 +13,7 @@ class Sampler final : public SynthBase {
     std::vector<Play> play; SamplePtr fwd, bwd; Smooth sRoot, sTune, sFine;
     const int iStart = p("start"), iEnd = p("end"), iOne = p("one"), iRev = p("rev"), iLoop = p("loop"), iLStart = p("lStart"), iLXf = p("lXf"), iRoot = p("root"), iTune = p("tune"), iFine = p("fine"), iA = p("a"), iD = p("d"), iS = p("s"), iMono = p("mono");
 public:
-    explicit Sampler(const ModuleDef& d) : SynthBase(d, .3f, 24), play(voices.size()) {}
+    explicit Sampler(const ModuleDef& d) : SynthBase(d, .3f, 24), play(voices.size()) { endsAtStart = true; }
     void setData(std::string_view json, const SampleBank& bank) override {
         const auto j = nlohmann::json::parse(json, nullptr, false);
         fwd = j.is_object() && j.contains("sample") && j["sample"].is_string() ? bank.get(j["sample"].get<std::string>()) : nullptr;
@@ -37,7 +37,7 @@ protected:
             if (voices[i].used && play[i].c.s) followRegion(play[i]);
             auto& q = play[i]; if (!voices[i].used || !q.c.s || (root == q.root && tune == q.tune && fine == q.fine)) continue;
             setRate(q);
-            const double left = q.end - q.nom; if (left > q.fade) q.fade = std::min(.005 * sr * q.ratio, left);   // a running end fade is left alone
+            const double left = q.end - q.nom; if (left > q.fade + 1e-6) q.fade = std::min(.005 * sr * q.ratio, left);   // a running end fade is left alone
         }
     }
     void startVoice(int i, bool legato) override {
@@ -92,7 +92,7 @@ private:
             if (next.a == q.c.a && next.e == q.c.e && next.x == q.c.x) return;
             q.was = q.c; q.c = next; if (next.loop && q.c.pos >= q.c.e) q.c.pos = q.c.a + std::fmod(q.c.pos - q.c.a, (double)(q.c.e - q.c.a));
             q.xf.start(sr);
-        } else if (ends && q.end < 1e299) {
+        } else if (ends && q.end < 1e299 && q.nom < q.end) {   // a note that has reached its end stays ended
             const double dur = q.c.s->seconds(), st0 = std::max(0.0, std::min((double)q.start, stop - .002) * dur), s1 = std::max((double)stop, .002) * dur;
             q.fade = .005 * sr * q.ratio; q.end = std::max((s1 - st0) * q.c.s->sampleRate, q.nom + q.fade);   // never cut without a fade
         }

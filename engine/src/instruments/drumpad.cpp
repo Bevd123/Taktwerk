@@ -14,7 +14,7 @@ class DrumPad final : public SynthBase {
     const int iTune = p("tune"), iDecay = p("decay"), iTone = p("tone"), iPunch = p("punch"), iWidth = p("width");
     Smooth tone, punch, sTune, sDecay, sWidth; Svf peak, low; float setTone = -1, setPunch = -1, panK = 1;
 public:
-    explicit DrumPad(const ModuleDef& d) : SynthBase(d, .3f, 32), play(voices.size()) {}
+    explicit DrumPad(const ModuleDef& d) : SynthBase(d, .3f, 32), play(voices.size()) { endsAtStart = true; }
     void setData(std::string_view json, const SampleBank& bank) override {
         pads.clear(); for (auto& x : voices) x.used = false;
         const auto j = nlohmann::json::parse(json, nullptr, false);

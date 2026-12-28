@@ -485,6 +485,29 @@ TEST_CASE("playlist: several dropped files are stems or songs by their lengths")
     for (const auto& q : { a, b, c, d, f, g }) q.deleteFile();
 }
 
+TEST_CASE("playlist: songs dropped together are crossfaded, the mix stays at the same loudness") {
+    const SureGrids sure_; juce::ModalComponentManager::getInstance()->cancelAllModalComponents(); Driver::pump(30);
+    Ed e(nullptr, 1400, 620); auto& s = e.s; const double bar = 384;
+    auto file = [](const char* name, double bpm, int beats, float tone, uint32_t seed) {   // a steady noise bed (uncorrelated between songs) under a quiet kick
+        tk::Audio a; a.sampleRate = 44100; const double spb = 60 / bpm; a.l.assign((size_t)(beats * spb * a.sampleRate), 0.f);
+        for (auto& x : a.l) { seed = seed * 1664525u + 1013904223u; x = .12f * ((float)(seed >> 8) / 8388608.f - 1); }
+        for (int b = 0; b < beats; b++) { const size_t at = (size_t)std::llround(b * spb * a.sampleRate); for (int i = 0; i < 3000 && at + (size_t)i < a.l.size(); i++) a.l[at + (size_t)i] += (b % 4 ? .18f : .26f) * (float)(std::sin(i * 6.283185307 * tone / 44100) * std::exp(-i / 700.0)); }
+        a.r = a.l; auto f = juce::File::getSpecialLocation(juce::File::tempDirectory).getNonexistentChildFile(name, ".wav"); tk::writeWav(utf8(f.getFullPathName()), a, 16); return f; };
+    const auto a = file("laut-124", 124, 160, 55, 3), b = file("laut-128", 128, 152, 82, 91);
+    const auto step = s.undoLabel(); const auto at = e.at(0, .5).toInt(); e.v.filesDropped({ a.getFullPathName(), b.getFullPathName() }, at.x, at.y);
+    auto check = [&](const char* when) {
+        CAPTURE(when); REQUIRE(e.n() == 2); const auto x = e.clip(0), y = e.clip(1); const double ov = x.t + x.d - y.t;
+        CHECK(ov > 6 * bar); CHECK(x.fadeOut == doctest::Approx(ov)); CHECK(y.fadeIn == doctest::Approx(ov)); CHECK(x.fadeShape == 1); CHECK(y.fadeShape == 1); CHECK(x.fadeIn == 0); CHECK(y.fadeOut == 0); };
+    check("placed"); for (int i = 0; i < 2400 && !(e.clip(0).warp && e.clip(1).warp); i++) Driver::pump(50); REQUIRE(e.clip(0).warp); REQUIRE(e.clip(1).warp); check("after the analysis");
+    juce::ModalComponentManager::getInstance()->cancelAllModalComponents(); Driver::pump(30);
+    const auto x = e.clip(0), y = e.clip(1); const double end = x.t + x.d; const auto out = render(e, end + 8 * bar); const double tempo = s.p().tempo;
+    auto rms = [&](double from) { const size_t i0 = (size_t)(from / tk::kPPQ * 60 / tempo * out.sampleRate), i1 = (size_t)((from + bar) / tk::kPPQ * 60 / tempo * out.sampleRate); REQUIRE(i1 <= out.l.size()); double q = 0, peak = 0; for (size_t i = i0; i < i1; i++) { q += out.l[i] * out.l[i]; peak = std::max(peak, (double)std::abs(out.l[i])); } CHECK(peak < 1); return std::sqrt(q / (double)(i1 - i0)); };
+    const double before = rms(y.t - 4 * bar), after = rms(end + 2 * bar); double worst = 0;
+    for (double t = y.t; t + bar <= end + 1; t += bar) { CAPTURE(t); const double d = db(rms(t), before); worst = std::max(worst, std::abs(d)); CHECK(std::abs(d) < 1); }
+    CHECK(std::abs(db(after, before)) < 1); MESSAGE("loudness through the overlap: within " << worst << " dB of the first song alone");
+    s.undo(); CHECK(e.n() == 0); CHECK(s.undoLabel() == step); a.deleteFile(); b.deleteFile();
+}
+
 TEST_CASE("playlist: a doubtful beat grid is marked and opens the check") {
     Ed e(nullptr, 1200, 420); auto& s = e.s; e.v.zy = 2; e.v.changed(~0u); const auto smp = clicks(e, 100, 48); const auto a = e.add(tk::PClip::Audio, -1, smp, 0, 0);
     const auto hook = openSampleEditorHook; std::string opened; openSampleEditorHook = [&](Session&, const std::string& id, int64_t) { opened = id; };

@@ -774,7 +774,7 @@ ProjectPtr loadArchive(const std::string& path, std::function<bool(double)> prog
                         catch (const std::runtime_error&) { bad++; for (int ch = 0; ch < m.channels; ch++) std::fill(dst[ch], dst[ch] + n, 0.f); }
                     }
                 }, progress, (double)c.at / (double)file.size, (double)(c.at + c.size) / (double)file.size);
-                if (bad) lost.push_back(quoted(m.name) + ": " + std::to_string(bad.load()) + " von " + std::to_string(blocks.size()) + " Audioblöcken sind beschädigt und jetzt stumm.");
+                if (bad) lost.push_back(quoted(m.name) + ": " + std::to_string(bad.load()) + " von " + std::to_string(blocks.size()) + " Audioblöcken " + (bad.load() == 1 ? "ist" : "sind") + " beschädigt und jetzt stumm.");
                 samples[m.id] = std::move(s);
                 count++;
             } catch (const Cancelled&) { throw; }

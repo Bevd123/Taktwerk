@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(TaktwerkNative VERSION 0.1.0 LANGUAGES C CXX)
+project(TaktwerkNative VERSION 0.2.0 LANGUAGES C CXX)
 option(TK_APP "Build the JUCE application" OFF)
 option(TK_AVX2 "Target x86-64-v3 (CPUs from about 2013 on)" ON)
 option(TK_SANITIZE "Address and UB sanitizer" OFF)

@@ -44,7 +44,7 @@ namespace detail {
 struct Novelty { double rate = 0; std::vector<float> band[4] /* onset strength: all, under 150 Hz, 150..2500, above */, thump /* rise in plain level, the low end counts most */; };
 bool novelty(const Sample&, Novelty&, double maxSeconds, const std::function<bool(double)>& progress);   // false: stopped
 std::vector<float> pulseCurve(const Novelty&);
-std::vector<double> tempos(const Novelty&, double lo, double hi, double seconds, float* sureness = nullptr /* 2: share of the first choice, and of its half or double */);
+std::vector<double> tempos(const Novelty&, double lo, double hi, double seconds, float* sureness = nullptr /* 3: share of the first choice, of its half or double, 1 if there is a kick on every beat */);
 struct Grid { double period = 0, first = 0, score = -1; };
 Grid combFit(const std::vector<float>& curve, double rate, double bpm, double span, long from, long to);
 double attackAt(const Sample&, double t, double radius, float* strength);

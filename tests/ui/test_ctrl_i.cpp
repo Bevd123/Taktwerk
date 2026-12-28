@@ -287,9 +287,10 @@ TEST_CASE("ctrl-i: one Ctrl+Z removes a dropped song, grid correction by hand, s
       auto* v = open(a, ids[0], ids[1]);
       auto song = [&] { return s.p().songs.at(smp); }; auto say = [&](const char* what) { MESSAGE(std::string(what) << ": bpm " << song().bpm << " first " << song().first << " beat0 at " << tk::beatAt(song(), 0) << ", clip t " << s.clip(ids[1])->t / 384 << " off " << s.clip(ids[1])->off << " d " << s.clip(ids[1])->d / 384 << " top '" << s.undoLabel().toStdString() << "' status '" << v->status().toStdString() << "'"); };
       auto nth = [&](const juce::String& text, int k) { juce::Button* out = nullptr; int i = 0; std::function<void(juce::Component&)> f = [&](juce::Component& c) { if (auto* b = dynamic_cast<juce::Button*>(&c)) if (b->getButtonText() == text && i++ == k) out = b; for (auto* q : c.getChildren()) f(*q); }; f(*v); REQUIRE(out); click(*out, out->getLocalBounds().getCentre().toFloat()); wait(300); };
-      nth("÷2"_u, 1); say("B half"); nth("×2"_u, 1); say("B double"); CHECK(song().bpm == doctest::Approx(g0.bpm)); CHECK(s.clip(ids[1])->d == doctest::Approx(d0)); CHECK(s.clip(ids[1])->off == doctest::Approx(off0));
-      nth("Eins", 1); { const auto r = v->laneArea(true); const double beat1 = std::round(v->beatOfTick(true, (v->overlapStart() + v->overlapEnd()) / 2) / 4) * 4 + 1; click(*v, { v->xOfTick(v->tickOfBeat(true, beat1)), (float)r.getCentreY() }); } wait(300); say("B one moved by one beat"); CHECK(tk::beatAt(song(), 0) != doctest::Approx(tk::beatAt(g0, 0)));
-      { const auto r = v->laneArea(true); wait(400); click(*v, { (float)r.getRight() - 40, (float)r.getCentreY() }, 3); a.shot("assistant-menu"); REQUIRE(pick("Tempo von Hand …"_u)); wait(300); CHECK(a.modalText().isNotEmpty()); keyRaw(kCtrlKey, true); keyRaw('a', true); keyRaw('a', false); keyRaw(kCtrlKey, false); type("128"); tap(kReturn); wait(300); say("B tempo typed 128"); CHECK(song().bpm == doctest::Approx(128)); }
+      auto fix = [&](const juce::String& entry) { nth("Takt korrigieren", 1); REQUIRE(pick(entry)); wait(300); };
+      fix("Halbes Tempo (erkannt wurde doppelt so schnell)"); say("B half"); CHECK(song().bpm == doctest::Approx(g0.bpm / 2)); fix("Doppeltes Tempo (erkannt wurde halb so schnell)"); say("B double"); CHECK(song().bpm == doctest::Approx(g0.bpm)); CHECK(s.clip(ids[1])->d == doctest::Approx(d0)); CHECK(s.clip(ids[1])->off == doctest::Approx(off0));
+      fix("Die Eins anklicken (erster Schlag eines Takts)"); { const auto r = v->laneArea(true); const double beat1 = std::round(v->beatOfTick(true, (v->overlapStart() + v->overlapEnd()) / 2) / 4) * 4 + 1; click(*v, { v->xOfTick(v->tickOfBeat(true, beat1)), (float)r.getCentreY() }); } wait(300); say("B one moved by one beat"); CHECK(tk::beatAt(song(), 0) != doctest::Approx(tk::beatAt(g0, 0)));
+      nth("128 BPM", 0); CHECK(a.modalText().isNotEmpty()); keyRaw(kCtrlKey, true); keyRaw('a', true); keyRaw('a', false); keyRaw(kCtrlKey, false); type("127"); tap(kReturn); wait(300); say("B tempo typed 127"); CHECK(song().bpm == doctest::Approx(127));
       juce::ignoreUnused(t0); press(*v, "Abbrechen"); wait(300); MESSAGE("after Abbrechen: history " << a.history().joinIntoString(" | ").toStdString()); }
     { // song without a grid when the assistant opens: it analyses itself
       App a; auto& s = a.s; const auto ids = place(a, { fa, fb }); s.amend(Samples, [](tk::Project& p) { p.songs.clear(); }); s.edit("Marke", Playlist, [](tk::Project& p) { p.markers.push_back({ 0, "x" }); }); s.undo(); REQUIRE(s.redoLabel() == "Marke"); const auto top = s.undoLabel();
@@ -341,7 +342,7 @@ TEST_CASE("ctrl-i: curve chooser and editing a curve the assistant made") {
     { auto& d = juce::Desktop::getInstance(); auto* menu = d.getComponent(d.getNumComponents() - 1); if (menu != &a.m) a.shot("chooser-menu", menu); }
     juce::String bass; for (const auto& q : tk::clipParams()) if (q.id == "eqL") bass = str(q.name); REQUIRE(pick(bass + " •"_u)); wait(200); CHECK_MESSAGE(a.depth() == depth, "choosing a curve is not an edit"); a.shot("curve-bass-shown");
     const auto* c = s.clip(ua); const auto* e = tk::clipEnv(*c, "eqL"); REQUIRE(e); const int n = (int)e->pts.size(); juce::String pts; for (auto& q : e->pts) pts << "(" << juce::String(q.t / 384, 2) << "," << juce::String(q.v, 2) << ") "; MESSAGE("bass curve of A: " << pts.toStdString());
-    int i = 1; const auto from = pl.getLocalPoint(&a.m, P(1010, 210)); const float v0 = e->pts[(size_t)i].v; drag(pl, from, from + P(0, 30)); const auto* e2 = tk::clipEnv(*s.clip(ua), "eqL"); MESSAGE("after dragging point 1 down: v " << v0 << " -> " << e2->pts[(size_t)i].v << ", points " << n << " -> " << e2->pts.size() << ", top '" << s.undoLabel().toStdString() << "'"); CHECK(a.depth() == depth + 1); CHECK(e2->pts[(size_t)i].v != v0);
+    int i = 1; const auto cr = pl.clipRect(ua); const float y0 = cr.getY() + PlaylistView::kHead + 5, y1 = cr.getBottom() - 5; const P from(cr.getX() + (float)(e->pts[(size_t)i].t * pl.px), y1 - e->pts[(size_t)i].v * (y1 - y0)); const float v0 = e->pts[(size_t)i].v; drag(pl, from, from + P(0, 30)); const auto* e2 = tk::clipEnv(*s.clip(ua), "eqL"); MESSAGE("after dragging point 1 down: v " << v0 << " -> " << e2->pts[(size_t)i].v << ", points " << n << " -> " << e2->pts.size() << ", top '" << s.undoLabel().toStdString() << "'"); CHECK(a.depth() == depth + 1); CHECK(e2->pts[(size_t)i].v != v0);
 }
 
 TEST_CASE("ctrl-i: unhappy material") {
@@ -394,9 +395,14 @@ TEST_CASE("ctrl-i: sizes and paint times of the new views") {
     a.br().setSize(360, 700); a.shot("browser-360", &a.br()); MESSAGE("browser repaint " << paint(a.br(), 20) << " ms");
 }
 
+namespace {
+/** the analysis with a chosen sureness, so that the clips follow the tempo whatever tk::st thinks */
+struct Sure { decltype(ui::song::analyser) real = ui::song::analyser; Sure(float v) { ui::song::analyser = [v](const tk::Sample& x, std::function<bool(double)> f) { auto g = tk::st::analyseSong(x, std::move(f)); g.gridSure = v; return g; }; } ~Sure() { ui::song::analyser = real; } };
+}
+
 TEST_CASE("ctrl-i: stems stay together through a transition") {
     const Song p1 { "St1", 124, 0, false, 3000, 44100, 0 }, p2 { "St2", 124, 0, false, 7000, 44100, 0 }; const auto g1 = write(p1, "wav", 45, "st"), g2 = write(p2, "wav", 45, "st"), fb = write(kB, "wav", 45, "full");
-    App a; auto& s = a.s; a.pl().dropFiles({ g1, g2 }, 0, 0); wait(1500); if (a.modalText().isNotEmpty()) tap(kReturn); wait(300); REQUIRE(s.p().clips.size() == 2); CHECK_MESSAGE(!s.p().clips[0].group.empty(), "imported stems form a group");
+    const Sure sure(.95f); App a; auto& s = a.s; a.pl().dropFiles({ g1, g2 }, 0, 0); wait(4000); if (a.modalText().isNotEmpty()) tap(kReturn); wait(300); REQUIRE(s.p().clips.size() == 2); CHECK_MESSAGE(!s.p().clips[0].group.empty(), "imported stems form a group"); CHECK(s.p().clips[0].group == s.p().clips[1].group); MESSAGE("stems dropped: warp " << (int)s.p().clips[0].warp << "/" << (int)s.p().clips[1].warp << ", grids " << (int)s.p().songs.size() << ", history " << a.history().joinIntoString(" | ").toStdString());
     const auto u1 = s.p().clips[0].uid, u2 = s.p().clips[1].uid; a.pl().dropFiles({ fb }, 4, 384 * 37); for (int i = 0; i < 100 && !s.p().songs.count(s.p().clips.back().sample); i++) wait(100); wait(400); const auto ub = s.p().clips.back().uid;
     auto* v = open(a, u1, ub); for (int i = 0; i < 100 && v->analysing(); i++) wait(100); v->setKind(tk::mix::Spec::BassSwap); v->accept(); wait(300); const auto au = render(s.project()); const auto* b = s.clip(ub);
     const auto sy = sync(s.p(), au, p1.click, p2.click, 384, b->t); MESSAGE("stem 1 against stem 2 before the transition: warp " << (int)s.clip(u1)->warp << "/" << (int)s.clip(u2)->warp << ", clip start " << s.clip(u1)->t << "/" << s.clip(u2)->t << " | " << describe(sy).toStdString()); CHECK(sy.worstDiff < .005);
@@ -416,5 +422,80 @@ TEST_CASE("ctrl-i: two mp3 songs, transition, save, reload, render") {
     const auto fa = write(kA, "mp3", 45, "mp3"), fb = write(kB, "mp3", 45, "mp3"); App a; auto& s = a.s; const auto ids = place(a, { fa, fb }); { auto* v = open(a, ids[0], ids[1]); v->setKind(tk::mix::Spec::BassSwap); v->accept(); wait(300); }
     const auto au = render(s.project()); const auto sy = sync(s.p(), au, kA.click, kB.click, s.clip(ids[1])->t, s.clip(ids[0])->t + s.clip(ids[0])->d); MESSAGE("mp3: " << describe(sy).toStdString()); CHECK(sy.worstDiff < .005);
     const auto file = scratch().getChildFile("mp3.taktwerk"); file.deleteFile(); tap('s', true); juce::ignoreUnused(file); noMenu(); juce::ModalComponentManager::getInstance()->cancelAllModalComponents(); REQUIRE(s.saveFile(file)); Session t; REQUIRE(t.openFile(file)); const auto bu = render(t.project()); REQUIRE(bu.l.size() == au.l.size()); double worst = 0; for (size_t i = 0; i < au.l.size(); i++) worst = std::max(worst, (double)std::abs(au.l[i] - bu.l[i])); MESSAGE("mp3 reload: max diff " << worst << ", project file " << file.getSize() / 1024 << " KB, the two mp3 " << (fa.getSize() + fb.getSize()) / 1024 << " KB"); CHECK(worst < 1e-3);
+}
+
+namespace {
+juce::String buttonsOutside(juce::Component& root, juce::Component& v) { juce::String out; std::function<void(juce::Component&)> f = [&](juce::Component& c) { if (!c.isVisible()) return; if (auto* b = dynamic_cast<juce::Button*>(&c)) { bool scrolled = false; for (auto* q = c.getParentComponent(); q && q != &v; q = q->getParentComponent()) scrolled |= dynamic_cast<juce::Viewport*>(q) != nullptr; const auto r = root.getLocalArea(&c, c.getLocalBounds()); if (!scrolled && (!root.getLocalBounds().contains(r) || r.getWidth() < 12 || r.getHeight() < 12)) out << "[" << b->getButtonText() << " " << r.toString() << "] "; } for (auto* k : c.getChildren()) f(*k); }; f(v); return out; }
+juce::String clipsText(Session& s) { juce::String o; for (auto& c : s.p().clips) if (c.type == tk::PClip::Audio) { auto x = s.p().sample(c.sample); o << str(x ? x->name : "?") << " t " << juce::String(c.t / 384, 2) << " d " << juce::String(c.d / 384, 1) << " tr " << c.track << " warp " << (int)c.warp << " grp " << (c.group.empty() ? "-" : "g") << " env " << (int)c.env.size() << "; "; } return o; }
+void modalDrop() { if (juce::ModalComponentManager::getInstance()->getNumModalComponents()) tap(kReturn); wait(300); }
+}
+
+TEST_CASE("ctrl-i2: assistant in a 900x560 and a 420 px window") {
+    const auto fa = write(kA), fb = write(kB);
+    for (auto [w, h] : { std::pair { 900, 560 }, { 420, 640 } }) {
+        App a(w, h); const auto ids = place(a, { fa, fb }); auto* v = open(a, ids[0], ids[1]); wait(200); const auto out = buttonsOutside(a.m, *v); const auto la = v->laneArea(false), lb = v->laneArea(true);
+        MESSAGE("window " << w << "x" << h << ": frame " << v->getParentComponent()->getBounds().toString().toStdString() << ", lanes " << la.getHeight() << "/" << lb.getHeight() << " px, buttons outside: " << out.toStdString()); a.shot("r2-assistant-" + juce::String(w)); CHECK(out.isEmpty()); CHECK(la.getHeight() > 20);
+        press(*v, str(tk::mix::kindName(tk::mix::Spec::BassSwap))); a.shot("r2-assistant-" + juce::String(w) + "-bass"); press(*v, "Übernehmen"_u); wait(300); CHECK(a.tr() == nullptr); CHECK(a.s.undoLabel() == "Übergang"_u);
+    }
+}
+
+TEST_CASE("ctrl-i2: Uebergang entfernen") {
+    const auto fa = write(kA), fb = write(kB); App a; auto& s = a.s; const auto ids = place(a, { fa, fb }); const auto clean = render(s.project()); const auto n0 = s.p().clips.size(); const auto autos0 = s.p().autos.size();
+    { auto* v = open(a, ids[0], ids[1]); CHECK(button(*v, "Übergang entfernen"_u) == nullptr); press(*v, str(tk::mix::kindName(tk::mix::Spec::BassSwap))); press(*v, "Übernehmen"_u); wait(300); }
+    const auto applied = s.project(); auto* v = open(a, ids[0], ids[1]); wait(200); a.shot("r2-remove", v); press(*v, "Übergang entfernen"_u); wait(400);
+    int env = 0; for (auto& c : s.p().clips) env += (int)c.env.size(); const auto au = render(s.project()); double worst = 0; for (size_t i = 0; i < std::min(au.l.size(), clean.l.size()); i++) worst = std::max(worst, (double)std::abs(au.l[i] - clean.l[i]));
+    MESSAGE("removed: clips " << n0 << "->" << s.p().clips.size() << ", autos " << autos0 << "->" << s.p().autos.size() << ", curves " << env << ", window open " << (a.tr() != nullptr) << ", top '" << s.undoLabel().toStdString() << "', render vs before the transition: max diff " << worst << " length " << au.l.size() << "/" << clean.l.size() << " | " << clipsText(s).toStdString());
+    CHECK(env == 0); CHECK(s.p().autos.size() == autos0); CHECK(s.p().clips.size() == n0); tap('z', true); wait(200); CHECK_MESSAGE(*s.project() == *applied, "one undo brings the transition back");
+}
+
+TEST_CASE("ctrl-i2: chain of three, first transition redone through the window") {
+    const auto fa = write(kA, "wav", 45, "full"), fb = write(kB, "wav", 45, "full"), fc = write(kC, "wav", 45, "full"); App a; auto& s = a.s; const auto ids = place(a, { fa, fb, fc });
+    auto apply = [&](int64_t x, int64_t y, tk::mix::Spec::Kind k, const char* tag) { auto* v = open(a, x, y); press(*v, str(tk::mix::kindName(k))); MESSAGE(std::string(tag) << ": status '" << v->status().toStdString() << "'"); press(*v, "Übernehmen"_u); wait(300); };
+    apply(ids[0], ids[1], tk::mix::Spec::BassSwap, "A>B"); apply(ids[1], ids[2], tk::mix::Spec::Blend, "B>C"); const auto second = render(s.project()); const double cT = s.clip(ids[2])->t;
+    apply(ids[0], ids[1], tk::mix::Spec::Filter, "A>B redone"); const auto au = render(s.project()); const tk::TempoMap map(s.p()); MESSAGE(clipsText(s).toStdString() << " autos " << s.p().autos.size() << ", C moved " << (s.clip(ids[2])->t - cT) / 384 << " bars");
+    for (auto [x, y, hx, hy, tag] : { std::tuple { ids[0], ids[1], kA.click, kB.click, "A>B" }, { ids[1], ids[2], kB.click, kC.click, "B>C" } }) { const auto* cx = s.clip(x); const auto* cy = s.clip(y); REQUIRE(cx); REQUIRE(cy); const auto sy = sync(s.p(), au, hx, hy, cy->t, cx->t + cx->d); MESSAGE(std::string(tag) << " bars " << cy->t / 384 << ".." << (cx->t + cx->d) / 384 << " " << describe(sy).toStdString()); CHECK(sy.n > 2); CHECK(sy.worstDiff < .005); }
+    MESSAGE("peak " << db([&] { double m = 0; for (float q : au.l) m = std::max(m, (double)std::abs(q)); return m; }()) << " dB, >12k " << db(highs(au.l, au.sampleRate).peak) << " dB"); juce::ignoreUnused(second, map);
+}
+
+TEST_CASE("ctrl-i2: two finished songs dropped together") {
+    const Sure sure(.95f); scratch().getChildFile("cache.json").deleteFile();
+    const auto fa = write(kA, "wav", 45, "full"), fb = write(kB, "wav", 45, "full");
+    { App a; auto& s = a.s; a.pl().px = .02; a.pl().changed(~0u); a.pl().filesDropped({ fa.getFullPathName(), fb.getFullPathName() }, (int)a.pl().at(0, .5).x, (int)a.pl().at(0, .5).y); wait(300); CHECK(a.modalText().isEmpty()); for (int i = 0; i < 200 && s.p().songs.size() < 2; i++) wait(100); wait(800); modalDrop();
+      MESSAGE("different length: " << clipsText(s).toStdString() << "tempo " << s.p().tempo << ", history " << a.history().joinIntoString(" | ").toStdString()); a.shot("r2-two-songs"); REQUIRE(s.p().clips.size() == 2); { const auto au = render(s.project()); const tk::TempoMap map(s.p()); const double s0 = s.p().clips[1].t, s1 = s.p().clips[0].t + s.p().clips[0].d; double pk = 0; for (float q : au.l) pk = std::max(pk, (double)std::abs(q)); MESSAGE("overlap " << (s1 - s0) / 384 << " bars, RMS alone " << db(rms(au.l, au.sampleRate, map.seconds(s0 - 4 * 384), map.seconds(s0))) << " dB, in the overlap " << db(rms(au.l, au.sampleRate, map.seconds(s0), map.seconds(s1))) << " dB, peak " << db(pk) << " dB, fades " << s.p().clips[0].fadeOut / 384 << "/" << s.p().clips[1].fadeIn / 384 << " | " << describe(sync(s.p(), au, kA.click, kB.click, s0, s1)).toStdString()); } CHECK(s.p().clips[0].group.empty()); CHECK(s.p().clips[0].warp); CHECK(s.p().clips[1].warp); s.undo(); s.undo(); CHECK(s.p().clips.empty()); }
+    // within two seconds of each other: the program asks
+    const auto g = write({ "Gleich", 122, 0, false, 5000, 44100, .9 }, "wav", 45, "full");
+    { App a; auto& s = a.s; a.pl().filesDropped({ fa.getFullPathName(), g.getFullPathName() }, (int)a.pl().at(0, .5).x, (int)a.pl().at(0, .5).y); wait(600); juce::StringArray all; for (int k = 0; k < juce::Desktop::getInstance().getNumComponents(); k++) collect(*juce::Desktop::getInstance().getComponent(k), all); MESSAGE("nearly equal length: popup " << (int)all.contains("Als einzelne Songs") << ", clips " << s.p().clips.size());
+      REQUIRE(pick("Als einzelne Songs")); for (int i = 0; i < 200 && s.p().songs.size() < 2; i++) wait(100); wait(800); modalDrop(); MESSAGE("as songs: " << clipsText(s).toStdString()); REQUIRE(s.p().clips.size() == 2); CHECK(s.p().clips[0].group.empty()); }
+}
+
+TEST_CASE("ctrl-i2: Raster pruefen, key shown as vermutlich") {
+    const auto real = ui::song::analyser; ui::song::analyser = [](const tk::Sample& x, std::function<bool(double)> f) { auto g = tk::st::analyseSong(x, std::move(f)); g.gridSure = .5f; g.keySure = .5f; return g; };
+    const auto fa = write({ "Zweifel", 122, 9, true, 3000, 44100, 0 }, "wav", 45, "doubt"), fb = write({ "Vielleicht", 128, 1, true, 5000, 44100, 0 }, "wav", 45, "doubt"); scratch().getChildFile("cache5.json").deleteFile();
+    { App a(1600, 1000, "cache5.json"); auto& s = a.s; int played = 0; s.previewSample = [&](tk::SamplePtr) { played++; }; s.stopPreview = [] {}; juce::String told; const auto toast = s.toast; s.toast = [&told, toast](const juce::String& t) { told << t << " / "; toast(t); };
+      a.br().addFolder(fa.getParentDirectory()); wait(300); a.pl().px = .03; a.pl().changed(~0u); a.pl().dropFiles({ fa }, 0, 0); for (int i = 0; i < 200 && s.p().songs.empty(); i++) wait(100); wait(800); MESSAGE("after drop: dialog '" << a.modalText().toStdString() << "', " << clipsText(s).toStdString() << "toast '" << told.toStdString() << "'"); modalDrop(); a.shot("r2-check-playlist");
+      REQUIRE(s.p().clips.size() == 1); CHECK_FALSE(s.p().clips[0].warp); const auto uid = s.p().clips[0].uid; const auto note = a.pl().checkRect(uid); CHECK_MESSAGE(!note.isEmpty(), "note in the clip");
+      a.br().select("f:" + fa.getFullPathName(), false); for (int i = 0; i < 100 && a.br().analysing(); i++) wait(100); wait(300); const auto* info = a.br().info("f:" + fa.getFullPathName()); MESSAGE("browser info " << (info != nullptr) << ", key text '" << ui::song::keyText(9, true, .5f).toStdString() << "'"); a.shot("r2-check-browser", &a.br());
+      { const auto rr = a.pl().checkRect(uid); const auto cv = a.pl().canvasComponent().getPosition().toFloat(); const auto cr = a.pl().clipRect(uid); P where = rr.getCentre(); if (!cr.expanded(2).contains(where)) where += cv; const auto t0 = juce::Time::getMillisecondCounterHiRes(); click(a.pl(), where); wait(500); auto* ed = findChild<SampleEditor>(a.m); MESSAGE("click on the note: editor " << (ed != nullptr) << ", preview started " << played << " after " << juce::Time::getMillisecondCounterHiRes() - t0 << " ms"); REQUIRE(ed); a.shot("r2-check-editor"); a.shot("r2-check-editor-window", ed);
+        MESSAGE("selection " << ed->selStart() << ".." << ed->selEnd() << " s, button Passt " << (button(*ed, "Passt") != nullptr)); CHECK(played > 0); CHECK(ed->selEnd() - ed->selStart() > 8); const auto top = s.undoLabel(); press(*ed, "Passt"); wait(400); MESSAGE("after Passt: " << clipsText(s).toStdString() << "top '" << s.undoLabel().toStdString() << "', note still there " << (int)!a.pl().checkRect(uid).isEmpty() << ", gridSure " << s.p().songs.at(s.clip(uid)->sample).gridSure); CHECK(s.clip(uid)->warp); CHECK(a.pl().checkRect(uid).isEmpty()); tap(0xffc9); wait(200); s.undo(); CHECK_FALSE(s.clip(uid)->warp); s.redo(); }
+      a.pl().dropFiles({ fb }, 1, 384 * 36); for (int i = 0; i < 200 && s.p().songs.size() < 2; i++) wait(100); wait(800); modalDrop(); auto* v = open(a, s.p().clips[0].uid, s.p().clips[1].uid); wait(300); a.shot("r2-doubt-assistant", v); v->setKind(tk::mix::Spec::BassSwap); MESSAGE("assistant with a doubtful B: status '" << v->status().toStdString() << "', match '" << ui::song::match(s.p().songs.begin()->second, s.p().songs.rbegin()->second).text << "', B warp after preview " << (int)s.p().clips[1].warp << ", Raster button " << (button(*v, "Raster prüfen"_u) != nullptr)); v->reject(); }
+    ui::song::analyser = real;
+}
+
+TEST_CASE("ctrl-i2: rescued project after damage, new project has a master limiter") {
+    const auto fa = write(kA, "wav", 45, "full"), fb = write(kB, "wav", 45, "full"); const auto file = scratch().getChildFile("damaged.taktwerk"); file.deleteFile();
+    { App a; const auto ids = place(a, { fa, fb }); juce::ignoreUnused(ids); REQUIRE(a.s.saveFile(file)); }
+    for (const char* how : { "a few bytes overwritten", "cut off at 60 %" }) {
+        MESSAGE("case: " << std::string(how) << ", file " << file.getSize());
+        juce::MemoryBlock d; const auto bad = scratch().getChildFile("bad.taktwerk"); file.copyFileTo(bad); REQUIRE(bad.loadFileAsData(d)); if (std::string(how) == "cut off at 60 %") d.setSize(d.getSize() * 6 / 10); else for (size_t i = d.getSize() / 3; i < d.getSize() / 3 + 64; i++) d[i] = (char)~d[i]; bad.replaceWithData(d.getData(), d.getSize()); const auto size = bad.getSize();
+        App a; auto& s = a.s; juce::String box;
+        // the rescue box runs a loop of its own inside openFile: look at it and close it from a timer
+        juce::Timer::callAfterDelay(1500, [&, how] { box = a.modalText(); a.shot("r2-rescue"); if (auto* w = juce::Component::getCurrentlyModalComponent()) { a.shot("r2-rescue-box-" + juce::String(how).substring(0, 3), w); w->exitModalState(1); } });
+        const bool ok = s.openFile(bad); wait(2000);
+        MESSAGE(std::string(how) << ": opened " << (int)ok << ", dialog '" << box.toStdString() << "', clips " << s.p().clips.size() << " samples " << s.p().samples.size() << ", file name after open '" << s.file().getFileName().toStdString() << "', dirty " << (int)s.dirty());
+        if (ok && !box.isEmpty()) { CHECK(s.file() == juce::File()); CHECK(s.dirty()); tap('s', true); wait(500); MESSAGE("ctrl+s after rescue: dialog '" << a.modalText().toStdString() << "' " << juce::ModalComponentManager::getInstance()->getNumModalComponents() << " modal, damaged file size " << bad.getSize() << " was " << size); CHECK(bad.getSize() == size); render(s.project()); }
+    }
+    { App a; auto& s = a.s; tap('n', true); wait(400); if (a.modalText().isNotEmpty()) tap(kReturn); wait(300); const auto& m = s.p().inserts.at(0); juce::String fx; for (auto& f : m.fx) fx << (f.type.empty() ? "-" : str(f.type)) << (f.type.empty() ? "" : (f.on ? "(on)" : "(off)")) << " "; MESSAGE("ctrl+n: master slots " << fx.toStdString() << ", dirty " << (int)s.dirty() << ", title '" << str(s.p().title).toStdString() << "'"); CHECK(fx.contains("limiter(on)")); CHECK_FALSE(s.dirty());
+      // hot material through the new master
+      a.pl().dropFiles({ fa }, 0, 0); a.pl().dropFiles({ fa }, 1, 0); wait(3000); modalDrop(); const auto au = render(s.project()); double pk = 0; for (float q : au.l) pk = std::max(pk, (double)std::abs(q)); MESSAGE("two copies on top of each other through the new project: peak " << db(pk) << " dB"); CHECK(pk <= 1.0); }
 }
 #endif

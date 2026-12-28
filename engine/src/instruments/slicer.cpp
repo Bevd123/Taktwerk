@@ -21,7 +21,7 @@ class Slicer final : public SynthBase {
     std::vector<Play> play; std::vector<double> slices; SamplePtr fwd, bwd; double bpm = 130; Smooth sTune, sDecay;
     const int iFit = p("fit"), iTune = p("tune"), iOne = p("one"), iRev = p("rev"), iA = p("a"), iD = p("d");
 public:
-    explicit Slicer(const ModuleDef& d) : SynthBase(d, .3f, 24), play(voices.size()) {}
+    explicit Slicer(const ModuleDef& d) : SynthBase(d, .3f, 24), play(voices.size()) { endsAtStart = true; }
     void setTempo(double t) override { bpm = t; }
     void setData(std::string_view json, const SampleBank& bank) override {
         const auto j = nlohmann::json::parse(json, nullptr, false);

@@ -307,7 +307,42 @@ std::vector<double> tempos(const Novelty& v, double lo, double hi, double second
     double strongest = 0; for (auto& c : list) strongest = std::max(strongest, cv.comb(c.bpm)); if (strongest < .1) return {};   // nothing that repeats
     if (seconds < 16 && list[0].bpm >= 150)   // a short loop read that fast is usually a slower beat with busy hats: take the half unless the ranking is sure
         for (size_t i = 1; i < list.size(); i++) if (std::abs(list[i].bpm * 2 / list[0].bpm - 1) < .02 && list[0].score - list[i].score < 5) { std::swap(list[0], list[i]); break; }
-    if (sureness) { double top = -1e9; for (auto& c : list) top = std::max(top, c.score); double z = 0, half = 0; for (auto& c : list) { const double e = std::exp(c.score - top); z += e; const double r = c.bpm / list[0].bpm; if (std::abs(r - 2) < .04 || std::abs(r - .5) < .01) half += e; } sureness[0] = (float)(std::exp(list[0].score - top) / z); sureness[1] = (float)(half / z); }
+    // a bare pulse read at half its rate: what comes between two beats is exactly what comes on them, and nothing else is there
+    if (list[0].bpm >= 75 && list[0].bpm <= 90) {
+        const double L = 60 / list[0].bpm * v.rate; constexpr int B = 48; bool twin = true, any = false; double fold[5][B] = {}, all[B] = {};
+        for (int c = 0; c < 5; c++) { const Channel& e = c < 4 ? v.band[c] : v.thump; for (size_t i = 0; i < e.size(); i++) { double q = (double)i / L; q -= std::floor(q); fold[c][(int)(q * B) % B] += e[i]; } }
+        for (int j = 0; j < B; j++) all[j] = fold[0][j];
+        const int top = (int)(std::max_element(all, all + B) - all);
+        for (int c = 0; c < 5; c++) {
+            auto near = [&](int at) { double m = 0; for (int d = -3; d <= 3; d++) m += fold[c][(at + d + 2 * B) % B]; return m; };
+            double total = 0; for (int j = 0; j < B; j++) total += fold[c][j]; const double a = near(top), b = near(top + B / 2);
+            if (a + b < .25 * total) continue; any = true;
+            twin &= std::min(a, b) > .85 * std::max(a, b) && a + b > .8 * total;
+        }
+        if (any && twin) { Candidate c = list[0]; c.bpm *= 2; list.insert(list.begin(), c); }
+    }
+    bool kicked = false;
+    // one kick per beat says what the beat is: hits of the low end, evenly spaced over the whole song
+    {
+        const Channel& e = v.thump; const long n = (long)e.size(); std::vector<float> sorted(e); std::sort(sorted.begin(), sorted.end()); float top = 0; if (n > 100) top = sorted[(size_t)(n - 1 - n / 200)];
+        std::vector<long> hit; for (long i = 1; i + 1 < n; i++) if (e[(size_t)i] > .5f * top && e[(size_t)i] >= e[(size_t)i - 1] && e[(size_t)i] >= e[(size_t)i + 1]) { if (!hit.empty() && i - hit.back() < (long)(.2 * v.rate)) { if (e[(size_t)i] > e[(size_t)hit.back()]) hit.back() = i; } else hit.push_back(i); }
+        if (top > 0 && hit.size() >= 12 && hit.back() - hit.front() > n * 3 / 4) {
+            std::vector<long> gap; for (size_t i = 1; i < hit.size(); i++) gap.push_back(hit[i] - hit[i - 1]); std::vector<long> g2(gap); std::nth_element(g2.begin(), g2.begin() + (long)g2.size() / 2, g2.end()); const double med = (double)g2[g2.size() / 2];
+            double sum = 0; size_t even = 0; for (long g : gap) if (std::abs((double)g - med) <= std::max(2.0, .025 * med)) { sum += (double)g; even++; }
+            if (even * 10 >= gap.size() * 9) {
+                const double bpm = 60 * v.rate / (sum / (double)even), r = bpm / list[0].bpm;
+                bool take = bpm >= 69.5 && bpm <= 180.5 && std::abs(r - 2) < .06;   // faster: there cannot be two kicks to a beat of this kind
+                if (bpm >= 69.5 && bpm <= 180.5 && std::abs(r - .5) < .02) {        // slower: only if nothing like a snare sits between them
+                    double on = 0, mid = 0; const Channel& m = v.band[2]; auto peak = [&](long at) { float q = 0; for (long k = std::max(0L, at - 3); k <= std::min(n - 1, at + 3); k++) q = std::max(q, m[(size_t)k]); return q; };
+                    for (size_t i = 0; i + 1 < hit.size(); i++) { on += peak(hit[i]); mid += peak((hit[i] + hit[i + 1]) / 2); }
+                    take = mid < .7 * on;
+                }
+                if (take) { Candidate c = list[0]; c.bpm = bpm; list.insert(list.begin(), c); }
+                kicked = std::abs(bpm / list[0].bpm - 1) < .02;
+            }
+        }
+    }
+    if (sureness) { double top = -1e9; for (auto& c : list) top = std::max(top, c.score); double z = 0, half = 0; for (auto& c : list) { const double e = std::exp(c.score - top); z += e; const double r = c.bpm / list[0].bpm; if (std::abs(r - 2) < .04 || std::abs(r - .5) < .01) half += e; } sureness[0] = (float)(std::exp(list[0].score - top) / z); sureness[1] = (float)(half / z); sureness[2] = kicked; if (kicked) { sureness[0] = std::max(sureness[0], .95f); sureness[1] = 0; } }   // half or double is no question then
     double best = list[0].bpm;
     if (seconds < 40) { double q = 0, qe = .03; for (int beats : { 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64 }) { const double t = beats * 60 / seconds, err = std::abs(t / best - 1); if (err < qe) { qe = err; q = t; } } if (q > 0 && cv.comb(q) > cv.comb(best) * .6) best = q; }
     else {
@@ -620,7 +655,10 @@ KeyProfile keyProfile(const Sample& b) {
 }
 }
 
-namespace detail { float keySureness(const Key& k) { return k.root < 0 ? 0.f : k.confidence; } }
+#include "keysure.h"
+namespace detail {
+float keySureness(const Key& k) { if (k.root < 0) return 0.f; const double p = std::clamp((double)k.confidence, 1e-4, 1 - 1e-4); return (float)(1 / (1 + std::exp(-(kKeySure[0] + kKeySure[1] * std::log(p / (1 - p)) + kKeySure[2] * p)))); }
+}
 Key detectKey(const Sample& b) {
     Key out; const detail::KeyProfile p = detail::keyProfile(b); if (!p.ok) return out;
     double mean = 0; for (float x : p.chroma) mean += x / 12; double var = 0; for (float x : p.chroma) var += (x - mean) * (x - mean); if (var < 1e-6) return out;

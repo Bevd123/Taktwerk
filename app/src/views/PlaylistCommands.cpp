@@ -603,10 +603,11 @@ void PlaylistView::arrangeSongs(Project& x, const std::vector<int64_t>& uids, co
     double end = t; bool longBefore = false;
     for (size_t i = 0; i < uids.size(); i++) {
         auto* c = ct::find(x, uids[i]); if (!c) continue; const bool mix = i > 0 && longBefore && c->d > 32 * bar; const double want = i == 0 ? t : std::max(0.0, mix ? end - 8 * bar : end);
-        c->t = std::round(want); song::intoProject(x, uids[i], files[i]); c = ct::find(x, uids[i]);
+        c->t = std::round(want); c->fadeIn = c->fadeOut = 0; song::intoProject(x, uids[i], files[i]); c = ct::find(x, uids[i]);
         // a warped song has its bar lines on the project's: move it by whole bars only
         if (c->warp && i > 0) { const double bars = (want - c->t) / bar; c->t += (mix ? std::round(bars) : std::ceil(bars - 1e-6)) * bar; }
         c->track = row; end = c->t + c->d; longBefore = c->d > 32 * bar;
     }
+    ct::crossfade(x, ct::Ids(uids.begin(), uids.end()));   // overlapping songs: equal-power fades, so the mix does not get louder
 }
 } // namespace ui

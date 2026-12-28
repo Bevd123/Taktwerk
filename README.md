@@ -2,6 +2,11 @@
 
 Eine Musik-Workstation (DAW) als natives Programm: Playlist, Channel Rack, Piano Roll, Mixer mit Crossfader, Sample-Editor, 14 Instrumente und 26 Effekte. Schwerpunkt: Songs ineinander mixen und Übergänge bauen.
 
+- **Übergänge:** Assistent mit acht Arten (Überblenden, Bass-Tausch, Filterfahrt, Echo-Ausklang, Bremse, Backspin, Loop-Roll, Schnitt), live anhören, jederzeit änderbar
+- **Songs im Takt:** Tempo, Taktraster und Tonart werden erkannt, Songs folgen dem Projekttempo mit gleicher Tonhöhe
+- **Alles überblendbar:** Lautstärke, Tempo, Tonhöhe, EQ und Filter als Kurven direkt im Clip, Automation für jeden Regler
+- **Zerlegen:** Stems importieren, schneiden, umbauen, grobe Trennung in Teile (Experiment)
+
 In Entwicklung, noch keine fertige Version.
 
 ## Ausprobieren (Windows)

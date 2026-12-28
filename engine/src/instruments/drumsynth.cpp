@@ -7,7 +7,7 @@ constexpr Svf::Type kNoiseType[8] = { Svf::LP, Svf::HP, Svf::BP, Svf::HP, Svf::H
 constexpr float kMetal[6] = { 1, 1.483f, 1.8f, 2.546f, 2.63f, 3.897f };
 class DrumSynth final : public SynthBase {
     struct V {
-        int model, seg; float k, f0, fk, ph[2], modPh, mph[6], fm, click, clickK, burst, clapE, clapDec, clapK, clapY; uint32_t age, noise, life, t; float freq, pEnv, pDec, dec, nDec, fmAmt, total; Punch punch;
+        int model, seg; float k, f0, fk, ph[2], modPh, mph[6], fm, click, clickK, burst, clapE, clapDec, clapK, clapY; uint32_t age, noise, life, t; float freq, pEnv, pDec, dec, nDec, fmAmt, total, burstMs; Punch punch;
         bool body, noisy, metal; Env bodyEnv, modEnv, noiseEnv, metalEnv; Svf nf, hp1, hp2, bp;
     };
     std::vector<V> o; std::vector<float> noiseBuf;
@@ -47,7 +47,7 @@ public:
     float lifeOf(const V& q) const {
         float life = .03f;
         if (q.body || q.metal) life = std::max(life, q.dec * 2.1f);
-        if (q.noisy) life = std::max(life, q.model == 2 ? 3 * q.burst / (float)sr + q.nDec * 2.1f : q.nDec * 2.1f);
+        if (q.noisy) life = std::max(life, q.model == 2 ? 3 * q.burstMs / 1000 + q.nDec * 2.1f : q.nDec * 2.1f);
         return life;
     }
     /** an envelope as a note would have it t frames after its start, for a layer that is switched on while the hit rings */
@@ -62,7 +62,7 @@ public:
     void startNoise(V& q, uint32_t t) {
         q.noisy = true;
         if (q.model == 2) {
-            q.burst = par(iBurst) / 1000 * (float)sr; q.clapK = (float)std::exp(-1 / (q.nDec / 4 * sr)); q.seg = -1; q.clapDec = std::exp(-4 / q.burst); q.age = t;
+            q.burstMs = par(iBurst); q.burst = q.burstMs / 1000 * (float)sr; q.clapK = (float)std::exp(-1 / (q.nDec / 4 * sr)); q.seg = -1; q.clapDec = std::exp(-4 / q.burst); q.age = t;
             const float tail = 3 * q.burst + .003f * (float)sr; q.clapY = (float)t > tail ? std::pow(q.clapK, (float)t - tail) : 0;
         } else startAged(q.noiseEnv, .0012f, q.nDec, t);
     }
@@ -97,7 +97,7 @@ public:
         if (par(iMetal) > 0) { q.metal = true; q.metalEnv.start(.0012f, q.dec, 0, .005, sr); }
         q.click = par(iClick) * 1.6f; q.clickK = (float)std::exp(-1 / (.0022 * sr)); q.bp.set(Svf::BP, 3200, .6f, 0, sr);
         q.noise = (uint32_t)std::llround(std::fmod((double)counter * .37, 1.7) * sr);
-        q.total = lifeOf(q); q.life = (uint32_t)(q.total * (float)sr); setFilters(q);
+        q.total = lifeOf(q); q.life = (uint32_t)(q.total * sr); setFilters(q);
     }
     bool renderVoice(int i, const VoiceBlock& b, float* l, float* r) override {
         auto& q = o[(size_t)i]; std::fill(l, l + b.n, 0.f);

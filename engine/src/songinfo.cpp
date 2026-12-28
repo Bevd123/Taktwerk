@@ -50,6 +50,17 @@ double stretchesAgree(const Curve& p, double rate, const std::vector<double>& ti
     }
     return all ? (double)good / all : .5;
 }
+/** share of the beats that carry an onset, and how much lies between them (the busiest quarter position against the beat) */
+void occupancy(const Curve& p, double rate, const std::vector<double>& times, float& covered, float& between) {
+    double m = 0; for (float v : p) m += v; m = std::max(1e-9, m / (double)std::max<size_t>(1, p.size()));
+    double sum[4] = {}; long hit = 0, n = 0;
+    for (size_t i = 0; i + 1 < times.size(); i++) for (int q = 0; q < 4; q++) {
+        const long c = (long)std::floor((times[i] + (times[i + 1] - times[i]) * q / 4) * rate + .5); if (c < 3 || c + 3 >= (long)p.size()) continue;
+        float top = 0; for (long k = c - 3; k <= c + 3; k++) top = std::max(top, p[(size_t)k]);
+        sum[q] += top; if (q == 0) { n++; hit += top > 2 * m; }
+    }
+    covered = n ? (float)hit / (float)n : 0.f; between = (float)std::min(2.0, std::max({ sum[1], sum[2], sum[3] }) / std::max(1e-9, sum[0]));
+}
 /** how well a grid is borne out: onset strength right at its beats, on the beats it was not fitted to */
 double borne(const Curve& p, double rate, const std::vector<double>& times, int parity) {
     double m = 0; for (float v : p) m += v; m = std::max(1e-9, m / (double)std::max<size_t>(1, p.size()));
@@ -236,7 +247,7 @@ PSong analyse(const Sample& s, const std::function<bool(double)>& progress, std:
     if (!go(0) || silent(s)) return {};
     Novelty v;
     if (!novelty(s, v, -1, [&](double p) { return go(.3 * p); })) return {};
-    float sureness[2] = {};
+    float sureness[3] = {};
     const auto cands = tempos(v, 70, 180, dur, sureness);
     if (!go(.45)) return {};
     { const Key k = detectKey(s); out.root = k.root; out.minor = k.minor; out.keySure = keySureness(k); }
@@ -248,7 +259,7 @@ PSong analyse(const Sample& s, const std::function<bool(double)>& progress, std:
     Grid g { 60 / bpm, 0, 0 };
     { double b = bpm; const long n = (long)p.size(); double span = .006;
       for (long len = 8000;; len *= 4) { const Grid q = combFit(p, v.rate, b, span, 0, std::min(n, len)); if (q.period > 0) { g = q; b = 60 / q.period; } span = .0015; if (len >= n) break; } }
-    if (dur < 40) { const double fit = std::round(dur / g.period); if (fit > 0 && std::abs(fit * 60 / dur / (60 / g.period) - 1) < .002) g.period = dur / fit; }
+    if (dur < 40) { const double fit = std::round(dur / g.period); if (fit > 0 && std::abs(dur / g.period - fit) < .04 && std::abs(std::remainder(g.first, g.period)) < .03) g.period = dur / fit; }   // a loop: whole beats from time 0
     double first = g.first, period = g.period;
     { auto t = lineTimes(first, period, dur); double sh = 0; snapTimes(s, t, &sh); first += sh; }
     {
@@ -336,9 +347,14 @@ PSong analyse(const Sample& s, const std::function<bool(double)>& progress, std:
         const auto grid = constant ? lineTimes(first, period, dur) : timesOf(knots);
         const bool fromStart = constant && startPrior(s, 0, period) > 0 && std::abs(std::remainder(first, period)) < .02;   // sounds from time 0, a beat is there
         const float odds = (float)std::clamp(std::log((phase.prob + 1e-4) / (1.0001 - phase.prob)) / 8, -1.0, 1.0);
-        const std::vector<float> e { phase.prob, phase.prob - phase.other, odds, sureness[0], sureness[1], (float)agree, constant ? 1.f : 0.f, (float)std::clamp(better, -.5, .5), (float)std::min(1.0, dur / 120), fromStart ? 1.f : 0.f, (float)stretchesAgree(p, v.rate, grid), (float)((60 / period - 120) / 60) };
+        float covered = 0, between = 1; occupancy(p, v.rate, grid, covered, between);
+        const std::vector<float> e { phase.prob, phase.prob - phase.other, odds, sureness[0], sureness[1], (float)agree, constant ? 1.f : 0.f, (float)std::clamp(better, -.5, .5), (float)std::min(1.0, dur / 120), fromStart ? 1.f : 0.f, (float)stretchesAgree(p, v.rate, grid), (float)((60 / period - 120) / 60), covered, between };
         if (evidence) *evidence = e;
         out.gridSure = sureOf(e);
+        // one onset on every beat and nothing in between: there is no other place for the beat, whatever the rest says (the bar stays open)
+        if (constant && covered > .9f && between < .15f && agree > .9) out.gridSure = std::max(out.gridSure, .92f);
+        // a kick on every beat of this very tempo, and the drums agree where it sits
+        if (constant && sureness[2] > 0 && phase.prob > .9f && covered > .9f && agree > .9) out.gridSure = std::max(out.gridSure, .9f);
     }
     if (constant) { out.bpm = 60 / period; if (std::abs(out.bpm - std::round(out.bpm)) < .006) out.bpm = std::round(out.bpm); out.first = first + (double)zero * period; }
     else {

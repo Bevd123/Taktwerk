@@ -22,18 +22,20 @@ class Organ final : public SynthBase {
         if (q.xf.left == 0 && want != q.mult) { q.oldMult = q.mult; q.oldPh = q.percPh; q.mult = want; q.xf.start(sr); }   // -1 = faded out
     }
     const int iDb = p("db1"), iPerc = p("perc"), iPercV = p("percV"), iPercD = p("percD"), iClick = p("click"), iLes = p("les"), iLesA = p("lesA"), iTone = p("tone");
-    std::vector<float> tab, sine, noise; float amp[kBars] = {};   // tab[k]: sum of the k+1 lowest harmonics, for culling above Nyquist
+    std::vector<float> tab, sine, harm, noise; float amp[kBars] = {};   // tab[k]: sum of the k+1 lowest harmonics, for culling above Nyquist
     Smooth tone, hz, dry, wet, depth; Svf lp; Delay dl[2]; float rx = 1, ry = 0, wc = 1, ws = 0; bool dirty = true;
 public:
-    explicit Organ(const ModuleDef& d) : SynthBase(d, .3f, 28), o(voices.size()), tab(kBars * (kN + 1)), sine(kN + 1) {
+    explicit Organ(const ModuleDef& d) : SynthBase(d, .3f, 28), o(voices.size()), tab(kBars * (kN + 1)), sine(kN + 1), harm(kBars * (kN + 1)) {
         for (int i = 0; i <= kN; i++) sine[(size_t)i] = (float)std::sin(2 * 3.141592653589793 * i / kN);
+        for (int b = 0; b < kBars; b++) for (int i = 0; i <= kN; i++) harm[(size_t)(b * (kN + 1) + i)] = sine[(size_t)((i * kHarm[b]) & (kN - 1))];
     }
     static float barGain(float b) { return b > 0 ? std::pow(10.f, (b - 8) * 3 / 20) * .2f : 0.f; }
     void build() {
         const float* prev = nullptr;
         for (int k = 0; k < kBars; k++) {
             float* t = &tab[(size_t)k * (kN + 1)]; const int b = kOrder[k]; const float a = amp[b];
-            for (int i = 0; i <= kN; i++) t[i] = (prev ? prev[i] : 0.f) + a * sine[(size_t)((i * kHarm[b]) & (kN - 1))];
+            const float* h = &harm[(size_t)b * (kN + 1)];   // contiguous, so the sum vectorises: tables are rebuilt all the time while drawbars fade
+            if (prev) for (int i = 0; i <= kN; i++) t[i] = prev[i] + a * h[i]; else for (int i = 0; i <= kN; i++) t[i] = 0.f + a * h[i];
             prev = t;
         }
     }

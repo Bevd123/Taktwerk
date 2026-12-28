@@ -6,12 +6,13 @@ SynthBase::SynthBase(const ModuleDef& d, float t, int maxPoly) : Instrument(d), 
     I = { p("a"), p("d"), p("s"), p("r"), p("fType"), p("fCut"), p("fRes"), p("fEnv"), p("fKey"), p("fA"), p("fD"), p("fS"), p("fR"), p("lfoShape"), p("lfoRate"), p("lfoPitch"), p("lfoCut"), p("lfoAmp"), p("mono"), p("glide"), p("drive"), p("chorus"), p("level") };
 }
 void SynthBase::prepare(double s) {
-    sr = s; for (auto& x : voices) x = {}; counter = 0; last = -1; grid = 0; tailLeft = 0; tailLen = (int64_t)(.08 * s); lfo.ph = 0; cl[0].ph = cl[1].ph = 0;
+    sr = s; for (auto& x : voices) x = {}; faded = false; counter = 0; last = -1; grid = 0; tailLeft = 0; tailLen = (int64_t)(.08 * s); lfo.ph = 0; cl[0].ph = cl[1].ph = 0;
     const double cs = s / kChunk; for (auto* q : { &sCut, &sRes, &sPitch, &sAmp, &sLfoCut, &sSus, &sFEnv, &sFSus, &sKey }) q->time(.012, cs); for (auto* q : { &sLevel, &sDry, &sPre, &sWet, &sCh }) q->time(.012, s);
     for (auto& c : ch) c.prepare((int)(.03 * s)); chHp.reset(); chHp.set(Svf::HP, 180, 1, 0, s); for (int c = 0; c < 2; c++) { osU[c].reset(); osD[c].reset(); }
     sPitch.snap(pitchTarget); prepared(); for (size_t i = 0; i < v.size(); i++) setParam((int)i, v[i], true);
 }
 void SynthBase::setParam(int i, float x, bool now) {
+    if (!now && v[(size_t)i] != x) faded = true;
     v[(size_t)i] = x; auto go = [&](Smooth& q, float t) { now ? q.snap(t) : q.set(t); };
     if (i == I.fCut) go(sCut, std::log2(std::max(16.f, x))); else if (i == I.fRes) go(sRes, x); else if (i == I.level) go(sLevel, dbGain(x) * trim); else if (i == I.lfoAmp) go(sAmp, x); else if (i == I.lfoCut) go(sLfoCut, x); else if (i == I.chorus) go(sCh, x * .8f);
     else if (i == I.drive) { const float k = 1 + x * x * 24; go(sPre, k); go(sWet, x > 0 ? 1.15f / std::pow(k, .1f) : 0); go(sDry, x > 0 ? 0.f : 1.f); }
@@ -19,7 +20,11 @@ void SynthBase::setParam(int i, float x, bool now) {
     if (I.level < 0) sLevel.snap(trim); if (I.drive < 0) { sDry.snap(1); sWet.snap(0); }
     paramChanged(i);
 }
+/** Frees voices that have died away. Their rest is still rendered up to the end of the control chunk, unless a note event
+ *  comes first: both places are the same for every block size. */
+void SynthBase::purge() { for (auto& x : voices) if (x.done) x.used = x.done = false; }
 void SynthBase::noteOn(const Note& n) {
+    purge();
     const int mode = (int)par(I.mono); const float gl = par(I.glide), lf = std::log2(keyFreq(n.key) * cents(n.fine)); const bool held = last >= 0 && voices[(size_t)last].used && voices[(size_t)last].held && !voices[(size_t)last].dying;
     tailLeft = tailLen;
     auto ramp = [&](SynthVoice& x, float from, float to, double sec) { x.lf = from; x.lfTo = to; x.lfLeft = std::max(1, (int)(sec * sr)); x.lfInc = (to - from) / x.lfLeft; x.fresh = true; };
@@ -39,11 +44,12 @@ void SynthBase::noteOn(const Note& n) {
     last = (int)slot; lastLf = lf; startVoice((int)slot, false);
 }
 void SynthBase::noteOff(int64_t id) {
+    purge();
     for (size_t i = 0; i < voices.size(); i++) { auto& x = voices[i]; if (!x.used || !x.held || x.dying || x.id != id) continue; x.held = false; float r = 0; x.fenv.release(); if (x.own && ownEnvelope(r)) x.gateLeft = x.gateLen = gateFrames(r); else x.amp.release(); releaseVoice((int)i); }
 }
 int SynthBase::gateFrames(float release) const { return (int)((release * 1.5 + .012) * sr); }
-void SynthBase::kill(int64_t id) { for (auto& x : voices) if (x.used && !x.dying && (id < 0 || x.id == id)) { x.dying = true; x.held = false; x.amp.kill(sr); } }
-void SynthBase::slide(float key, double sec) { const float to = std::log2(keyFreq(key)); for (auto& x : voices) if (x.used && x.held) { x.key = key; x.lfTo = to; x.lfLeft = std::max(1, (int)(std::max(sec, .004) * sr)); x.lfInc = (to - x.lf) / x.lfLeft; x.fresh = true; } lastLf = to; }
+void SynthBase::kill(int64_t id) { purge(); for (auto& x : voices) if (x.used && !x.dying && (id < 0 || x.id == id)) { x.dying = true; x.held = false; x.amp.kill(sr); } }
+void SynthBase::slide(float key, double sec) { purge(); const float to = std::log2(keyFreq(key)); for (auto& x : voices) if (x.used && x.held) { x.key = key; x.lfTo = to; x.lfLeft = std::max(1, (int)(std::max(sec, .004) * sr)); x.lfInc = (to - x.lf) / x.lfLeft; x.fresh = true; } lastLf = to; }
 void SynthBase::updateFilter(SynthVoice& x, float det) {
     static constexpr Svf::Type T[5] = { Svf::LP, Svf::LP, Svf::HP, Svf::BP, Svf::Notch }; const float r = sRes.y, base = clampv(std::exp2(sCut.y) * x.fKeyMul, 16.f, kTop), f = std::min(base * cents(det), (float)sr * .49f); const auto t = T[x.fType];
     if (x.fType == 1) { x.f[0].set(t, f, -3 + r * 5, 0, sr); x.f[1].set(t, f, r * 20, 0, sr); } else x.f[0].set(t, f, x.fType == 2 || x.fType == 0 ? r * 22 : .5f + r * 14, 0, sr);
@@ -63,16 +69,18 @@ void SynthBase::render(float* L, float* R, int total) {
             static constexpr double F[2] = { .55, .71 }; for (int q = 0; q < 2; q++) { cm0[q] = cl[q].value(0); cl[q].advance(F[q], kChunk, sr); cm1[q] = cl[q].value(0); } control(); }
         bool any = false;
         for (size_t i = 0; i < voices.size(); i++) {
-            auto& x = voices[i]; if (!x.used) continue; any = true;
-            if (x.gateLeft >= 0 && !x.dying) {   // the gate closes on the control grid, so the host's block size cannot move it
+            auto& x = voices[i]; if (!x.used) continue; if (!x.done) any = true;   // died voices no longer keep the instrument awake
+            if (x.stop && grid == 0) { x.stop = false; x.amp.kill(sr); }
+            if (x.gateLeft >= 0 && !x.dying) {   // once faded the gate closes on the control grid, so the host's block size cannot move it
                 if (grid == 0) { float r = 0; if (ownEnvelope(r) && gateFrames(r) != x.gateLen) { x.gateLeft = std::max(0, gateFrames(r) - (x.gateLen - x.gateLeft)); x.gateLen = gateFrames(r); } }   // release faded after note off
-                if (grid == 0 && x.gateLeft < kChunk) { x.dying = true; x.amp.kill(sr); } else x.gateLeft -= n;
+                if (faded && grid == 0 && x.gateLeft < kChunk) { x.dying = true; x.amp.kill(sr); } else if ((x.gateLeft -= n) < 0) { x.dying = true; x.amp.kill(sr); }   // untouched projects render as ever
             }
             const bool now = grid == 0 || x.fresh; const int ahead = kChunk - grid;   // pitch and cutoff are evaluated once per control chunk, so block splits cannot change them
             if (now) { x.fresh = false; x.hz = std::exp2(x.lf + (x.lfLeft > 0 ? x.lfInc * (float)std::min(ahead / 2, x.lfLeft) : 0.f) + bend / 1200.f); if (x.fType < 5) { float e = 0; for (int k = 0; k < ahead; k++) e = x.fenv.next(); x.fKeyMul = I.fKey >= 0 ? std::exp2((x.key - 60) / 12 * sKey.y) : 1; const float base = clampv(std::exp2(sCut.y) * x.fKeyMul, 16.f, kTop); x.fAmt = std::min(1200 * std::log2(kTop / base), sFEnv.y * 7200); updateFilter(x, x.fAmt * e + cutMod); } }
             if (x.lfLeft > 0) { x.lfLeft -= std::min(n, x.lfLeft); x.lf = x.lfTo - x.lfInc * (float)x.lfLeft; }   // closed form: no rounding drift
             x.amp.fill(env, n); const VoiceBlock b { n, x.hz, env, cents(bend) };
-            if (!renderVoice((int)i, b, vl, vr) && !x.dying) { x.dying = true; x.held = false; x.amp.kill(sr); }
+            const bool alive = renderVoice((int)i, b, vl, vr); const bool whole = endsAtStart ? grid == 0 : grid + n == kChunk;   // an end counts only where every block size sees the same
+            if (!alive && whole && !x.dying) { x.dying = true; x.held = false; x.stop = true; }
             if (x.xfade > 0) {
                 float ol[kChunk], orr[kChunk]; std::copy(vl, vl + n, ol); std::copy(vr, vr + n, orr);
                 if (x.gType < 5) { x.g[0].process(ol, orr, n); if (x.gType == 1) x.g[1].process(ol, orr, n); }
@@ -82,7 +90,7 @@ void SynthBase::render(float* L, float* R, int total) {
                 x.xfade = std::max(0, x.xfade - n);
             } else if (x.fType < 5) { x.f[0].process(vl, vr, n); if (x.fType == 1) x.f[1].process(vl, vr, n); }
             for (int k = 0; k < n; k++) { const float g = env[k] * x.velGain; vl[k] *= g; vr[k] *= g; } panStereo(vl, vr, n, x.pan); for (int k = 0; k < n; k++) { ml[k] += vl[k]; mr[k] += vr[k]; }
-            if (x.amp.finished() && !x.own && !(x.held && x.keep)) x.used = false; else if (!x.amp.on()) x.used = false;
+            if (x.amp.finished() && !x.own && !(x.held && x.keep)) { if (faded) x.done = true; else x.used = false; } if (!x.amp.on() || (x.done && grid + n == kChunk)) x.used = x.done = false;
         }
         tailLeft = any ? tailLen : std::max<int64_t>(0, tailLeft - n);
         if (amp > 1e-5f) { const float g = 1 - amp * .5f + lfoVal * amp * .5f; for (int k = 0; k < n; k++) { ml[k] *= g; mr[k] *= g; } }
