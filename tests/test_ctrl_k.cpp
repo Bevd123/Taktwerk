@@ -1,5 +1,6 @@
 // Controller K: clip engine and realtime stretcher, judged with own measures. Prints findings; opt-in (TKK=<part>), minutes long.
 #include "doctest.h"
+#include <array>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>

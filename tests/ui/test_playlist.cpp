@@ -354,7 +354,7 @@ TEST_CASE("playlist: warped clips sit on the bar lines, also through a tempo ram
     REQUIRE(run(e.v.clipMenu(a, {}), "Doppeltes Tempo (2)")); CHECK(e.get(a).d == doctest::Approx(16 * 96).epsilon(.001)); s.undo();
     CHECK(e.get(a).keepPitch); REQUIRE(run(e.v.clipMenu(a, {}), "Tonhöhe halten"_u)); CHECK_FALSE(e.get(a).keepPitch); s.undo();
     // trimming the left edge keeps what is heard at a given bar
-    const auto q = e.v.clipRect(a); e.d.drag({ q.getX() + 2, q.getBottom() - 8 }, { q.getX() + 2 + bar * .2f, q.getBottom() - 8 }); CHECK(e.get(a).t == bar * 2); CHECK(e.get(a).off == bar); CHECK(e.v.sourceAt(a, 0) == doctest::Approx(2.4).epsilon(.001)); s.undo();
+    const auto q = e.v.clipRect(a); e.d.drag({ q.getX() + 2, q.getBottom() - 8 }, { q.getX() + 2 + (float)bar * .2f, q.getBottom() - 8 }); CHECK(e.get(a).t == bar * 2); CHECK(e.get(a).off == bar); CHECK(e.v.sourceAt(a, 0) == doctest::Approx(2.4).epsilon(.001)); s.undo();
     REQUIRE(run(e.v.clipMenu(a, {}), "Dem Projekttempo folgen")); CHECK_FALSE(e.get(a).warp); CHECK(e.get(a).d == doctest::Approx(32 * .6 * 130 / 60 * 96).epsilon(.002)); s.undo();
     // a sample without a beat grid is analysed off the message thread first
     const auto other = clicks(e, 120, 32, false, "Neu"); const auto b = e.add(tk::PClip::Audio, -1, other, 1, 0); const auto before = s.undoLabel(); e.v.selection = { b };
@@ -367,7 +367,7 @@ TEST_CASE("playlist: bookkeeping records of transitions stay untouched") {
     const tk::PEnv rec { "tx:test", { { 100, .5f, 0, false, false } } }; s.edit("r", Playlist, [&](tk::Project& p) { ct::find(p, a)->env.push_back(rec); });
     auto has = [&](int64_t u) { for (const auto& k : e.get(u).env) if (k.param == rec.param) return k.pts == rec.pts; return false; };
     CHECK_FALSE(e.v.chooserRect(a).isEmpty()); e.v.selection = { a };
-    auto q = e.v.clipRect(a); e.d.drag({ q.getX() + 2, q.getBottom() - 8 }, { q.getX() + 2 + bar * .25f, q.getBottom() - 8 }); CHECK(e.get(a).t == bar * 2); CHECK(has(a)); s.undo();
+    auto q = e.v.clipRect(a); e.d.drag({ q.getX() + 2, q.getBottom() - 8 }, { q.getX() + 2 + (float)bar * .25f, q.getBottom() - 8 }); CHECK(e.get(a).t == bar * 2); CHECK(has(a)); s.undo();
     e.d.drag(e.head(a), e.head(a) + P(bar * .25f, 0)); CHECK(has(a)); s.undo();
     e.d.drag(e.head(a), e.head(a) + P(bar * 8 * .25f, 0), kShift); REQUIRE(e.n() == 2); CHECK(e.clip(1).env.empty()); s.undo();
     e.v.selection = { a }; e.v.duplicate(); REQUIRE(e.n() == 2); CHECK(e.clip(1).env.empty()); s.undo(); e.v.selection = { a }; e.v.copy(); e.v.paste(); REQUIRE(e.n() == 2); CHECK(e.clip(1).env.empty()); s.undo();
@@ -382,8 +382,8 @@ TEST_CASE("playlist: grouped clips act together") {
     e.v.selection = {}; e.d.click(e.head(a)); CHECK(e.v.selection.size() == 2); e.d.shot("group");
     e.d.click(e.head(a), kAlt); CHECK(e.v.selection == ct::Ids { a });                                                  // Alt picks one
     e.v.selection = {}; e.d.drag(e.head(a), e.head(a) + P(bar * .25f, 0)); CHECK(e.get(a).t == bar); CHECK(e.get(b).t == bar); s.undo(); CHECK(e.get(b).t == 0);
-    e.v.selection = {}; auto q = e.v.clipRect(a); e.d.drag({ q.getRight() - 2, q.getBottom() - 8 }, { q.getRight() - 2 - bar * .25f, q.getBottom() - 8 }); CHECK(e.get(a).d == e.get(b).d); CHECK(e.get(a).d < bar * 4); s.undo();
-    e.v.selection = {}; q = e.v.clipRect(a); e.d.drag({ q.getX() + 3, q.getY() + 19 }, { q.getX() + bar * .25f, q.getY() + 19 }); CHECK(e.get(a).fadeIn == doctest::Approx(bar)); CHECK(e.get(b).fadeIn == e.get(a).fadeIn); s.undo(); CHECK(e.get(b).fadeIn == 0);
+    e.v.selection = {}; auto q = e.v.clipRect(a); e.d.drag({ q.getRight() - 2, q.getBottom() - 8 }, { q.getRight() - 2 - (float)bar * .25f, q.getBottom() - 8 }); CHECK(e.get(a).d == e.get(b).d); CHECK(e.get(a).d < bar * 4); s.undo();
+    e.v.selection = {}; q = e.v.clipRect(a); e.d.drag({ q.getX() + 3, q.getY() + 19 }, { q.getX() + (float)bar * .25f, q.getY() + 19 }); CHECK(e.get(a).fadeIn == doctest::Approx(bar)); CHECK(e.get(b).fadeIn == e.get(a).fadeIn); s.undo(); CHECK(e.get(b).fadeIn == 0);
     e.key('C'); e.d.click(e.at(bar * 2, .5)); CHECK(e.n() == 4); CHECK(s.undoLabel() == "Clips schneiden"); s.undo(); CHECK(e.n() == 2); e.key('P');
     e.d.click(e.body(a), kRight); CHECK(e.n() == 0); s.undo(); CHECK(e.n() == 2);
     e.v.selection = { a }; CHECK(run(e.v.clipMenu(a, {}), "Gruppierung lösen"_u)); CHECK(e.get(a).group.empty()); CHECK(e.get(b).group.empty()); s.undo(); CHECK_FALSE(e.get(b).group.empty());

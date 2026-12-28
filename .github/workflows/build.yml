@@ -42,6 +42,9 @@ jobs:
           $null = $p.CloseMainWindow(); if (-not $p.WaitForExit(10000)) { $p.Kill(); throw "Taktwerk did not close" }
           "closed with code $($p.ExitCode)"
       - run: cmake --build build --config Release --parallel
+      - name: Render the demo songs, test material
+        shell: pwsh
+        run: New-Item -ItemType Directory -Force reference/demos | Out-Null; foreach ($d in Get-ChildItem assets/demos/*.json) { build/Release/tk.exe render $d.FullName "reference/demos/$($d.BaseName).wav" }
       - run: build\Release\tk-tests.exe
       - run: build\Release\tk.exe bench assets\demos\nachtfahrt.json
         if: success() || failure()
@@ -52,8 +55,9 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install -y ninja-build xvfb libasound2-dev libfreetype-dev libfontconfig1-dev libgl1-mesa-dev libx11-dev libxcomposite-dev libxcursor-dev libxext-dev libxi-dev libxinerama-dev libxrandr-dev libxrender-dev libxtst6
+      - run: sudo apt-get update && sudo apt-get install -y ninja-build xvfb libasound2-dev libfreetype-dev libfontconfig1-dev libgl1-mesa-dev libx11-dev libxcomposite-dev libxcursor-dev libxext-dev libxi-dev libxinerama-dev libxrandr-dev libxrender-dev libxtst6 ffmpeg
       - run: cmake -S . -B build -G Ninja -DTK_APP=ON && ninja -C build
+      - run: mkdir -p reference/demos && for d in assets/demos/*.json; do build/tk render "$d" "reference/demos/$(basename "$d" .json).wav"; done
       - run: build/tk-tests
       - run: xvfb-run -a -s "-screen 0 1920x1200x24" build/app/tk-ui-tests
         if: success() || failure()

@@ -1,4 +1,5 @@
 // Dedicated views of the synthesizers, after js/audio/instruments/*.js. All curves are computed from the parameters.
+#include <array>
 #include "Base.h"
 
 namespace ui::plug {

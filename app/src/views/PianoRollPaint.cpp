@@ -1,3 +1,4 @@
+#include <array>
 #include "PianoRollImpl.h"
 
 namespace ui {

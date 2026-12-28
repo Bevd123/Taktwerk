@@ -1,4 +1,5 @@
 // The real piano roll driven with synthetic mouse and key events; the project is checked afterwards.
+#include <array>
 #include <cstdio>
 #include "Driver.h"
 #include "MainView.h"
