@@ -30,7 +30,7 @@ inline void flushTiny(Svf& f) { for (int c = 0; c < 2; c++) { flushTiny(f.c1[c])
 inline void sanitise(float* x, int n) { for (int i = 0; i < n; i++) x[i] = std::abs(x[i]) < 1e6f ? x[i] : 0.f; }
 
 /** Smooth that lands exactly on its target (float one-poles stall just short of it) */
-struct Glide {
+struct DynGlide {
     float y = 0, t = 0, k = 1;
     /** step = frames between two next() calls; tau .012 is the parameter smoothing of the web version */
     void time(double sr, int step = 1, double tau = .012) { k = (float)(1 - std::exp(-step / (tau * sr))); }
@@ -153,7 +153,7 @@ private:
         flushTiny(r); flushTiny(r1); flushTiny(lv); flushTiny(f); flushTiny(sa); flushTiny(ss);
     }
 
-    Mode mode; int Q, ph = 0; double sr = 44100; Glide val[kFields];
+    Mode mode; int Q, ph = 0; double sr = 44100; DynGlide val[kFields];
     float h[4] = {}, peak = 0, sq = 0, r = 0, r1 = 0, lv = 0, holdLeft = 0, f = 1e-4f, sa = 1e-4f, ss = 1e-4f, g = 1, gEnd = 1, dg = 0;
     float slope = 0, slope2 = 0, mk = 1, hpk = 0, ka = 0, kr = 0, holdN = 0, kPk = 0, kRms = 0, kF = 0, kFr = 0, kSa = 0, kSs = 0, kGain = 0;
     bool open = false, fresh = true, dirty = false;

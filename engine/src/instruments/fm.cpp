@@ -1,6 +1,6 @@
 // FM: six operators, eleven algorithms, per-operator ADSR, feedback wave on operator 6. Port of js/audio/instruments/fm.js.
 // As in the node graph the modulators add Hz to the carrier frequency (linear FM, not phase modulation).
-#include "tk/synth.h"
+#include "ramp.h"
 #include <array>
 #include <string>
 namespace tk {
@@ -34,8 +34,8 @@ const Wave& fbWave(int q) {
 float beta(float l) { return 11 * std::pow(std::max(0.f, l), 2.4f); }
 
 class Fm final : public SynthBase {
-    struct Op { float ph = 0, ratio = 1, devRatio = 1, det = 1, car = 0, dev = 0, decay = 1; Env eg; };   // decay: how much of the way to sustain is left
-    struct Voice { Op op[kOps]; int alg = 0, act = 0, fb = 0; float velDev = 0, keyDev = 1; int64_t natural = 0; bool sustains = true, released = false; };   // natural: frames until a note without sustain ends
+    struct Op { float ph = 0, ratio = 1, devRatio = 1, det = 1, car = 0, dev = 0, decay = 1, d = 1, rl = .1f, tabRatio = 1, tabDet = 1; Env eg; };   // decay: how much of the way to sustain is left
+    struct Voice { Op op[kOps]; int alg = 0, act = 0, fb = 0, oldFb = 0; XFade xf; int64_t age = 0; float velDev = 0, keyDev = 1; int64_t natural = 0; bool sustains = true, released = false; };   // natural: frames until a note without sustain ends
     std::vector<Voice> o;
     const int iAlg = p("alg"), iFb = p("fb"), iIndex = p("index"), iVel = p("vMod");
     int iR[kOps], iT[kOps], iL[kOps], iA[kOps], iD[kOps], iS[kOps], iRl[kOps];
@@ -64,12 +64,38 @@ public:
         q.velDev = (x.vel - .8f) * 1.6f; q.keyDev = std::exp2(-std::max(0.f, x.key - 72) / 30); const float devScale = (1 + q.velDev * par(iVel)) * q.keyDev;
         float nat = 0; const float norm = carNorm(a);
         for (int k = 0; k < kOps; k++) if (q.act >> k & 1) {
-            auto& op = q.op[k]; op.ratio = op.devRatio = std::max(.001f, par(iR[k])); op.det = cents(par(iT[k])); const float lv = par(iL[k]);
-            const float at = par(iA[k]), dc = par(iD[k]), s = par(iS[k]); op.eg.start(at, dc, s, par(iRl[k]), sr);
+            auto& op = startOp(q, k); const float lv = par(iL[k]);
             op.car = lv * lv * norm; op.dev = beta(lv) * devScale * par(iIndex);
-            if (a.car >> k & 1) nat = std::max(nat, at + dc * 2.2f);
+            if (a.car >> k & 1) nat = std::max(nat, par(iA[k]) + op.d * 2.2f);
         }
-        q.natural = (int64_t)(std::max(nat, .01f) * sr);
+        q.natural = (int64_t)(std::max(nat, .01f) * sr); q.sustains = sustainsNow(q, a);
+    }
+    static bool sustainsNow(const Voice& q, const Alg& a) { for (int k = 0; k < kOps; k++) if (((q.act & a.car) >> k & 1) && q.op[k].eg.s > .0004f) return true; return false; }
+    Op& startOp(Voice& q, int k) {
+        auto& op = q.op[k]; op.ratio = op.devRatio = op.tabRatio = std::max(.001f, par(iR[k])); op.det = op.tabDet = cents(par(iT[k])); op.d = par(iD[k]); op.rl = par(iRl[k]);
+        op.eg.start(par(iA[k]), op.d, par(iS[k]), op.rl, sr); return op;
+    }
+    /** envelope times, feedback and operators switched on while the note sounds */
+    void control() override {
+        for (size_t i = 0; i < voices.size(); i++) {
+            if (!voices[i].used) continue; auto& q = o[i]; const Alg& a = kAlg[q.alg];
+            for (int added = activeOps(a) & ~q.act, k = 0; added; k++, added >>= 1) if (added & 1) {
+                auto& op = startOp(q, k); op.ph = 0; op.car = op.dev = 0; q.act |= 1 << k;   // level glides up from 0
+                // the envelope is where it would be had the operator sounded from the start
+                const int attack = op.eg.left;
+                if (q.age >= attack) { const float s = op.eg.s; op.decay = std::pow(op.eg.kd, (float)(q.age - attack)); op.eg.y = s + (1 - s) * op.decay; op.eg.st = Env::Hold; }
+                else for (int64_t t = 0; t < q.age; t++) op.eg.next();
+                if (q.released) op.eg.release();
+            }
+            for (int k = 0; k < kOps; k++) if (q.act >> k & 1) {
+                auto& op = q.op[k]; const float d = par(iD[k]), rl = par(iRl[k]); if (d == op.d && rl == op.rl) continue;
+                if (!q.released && (a.car >> k & 1)) q.natural = (int64_t)((double)q.natural * d / std::max(1e-4f, op.d));
+                op.d = d; op.rl = rl; op.eg.rates(d, rl, sr);
+            }
+            for (auto& op : q.op) { op.tabRatio = op.ratio; op.tabDet = op.det; }   // wave table choice and note end are decided once per chunk
+            if (!q.released) q.sustains = sustainsNow(q, a);
+            const int fb = (int)std::lround(par(iFb) * 12); if (q.xf.left == 0 && fb != q.fb) { q.oldFb = q.fb; q.fb = fb; q.xf.start(sr); }
+        }
     }
     static float carNorm(const Alg& a) { int n = 0; for (int k = 0; k < kOps; k++) n += a.car >> k & 1; return 1 / std::sqrt((float)n); }
     void releaseVoice(int i) override {
@@ -87,12 +113,13 @@ public:
             if (!(q.act >> k & 1)) continue;
             auto& op = q.op[k]; const int to = a.mod[k] & q.act; const bool car = a.car >> k & 1;
             const float lv = par(iL[k]), carTo = lv * lv * norm, devTo = beta(lv) * devScale * index, ratioTo = std::max(.001f, par(iR[k]));
-            const float detTo = cents(par(iT[k])), susTo = par(iS[k]), base = op.ratio * f, det = op.det * bend, devF = op.devRatio * f;
+            const float detTo = cents(par(iT[k])), susTo = par(iS[k]), devF = op.devRatio * f;
             float s[kChunk], ph[kChunk], acc = op.ph;
             for (int j = 0; j < n; j++) { ph[j] = acc; op.ratio += (ratioTo - op.ratio) * smR; op.det += (detTo - op.det) * sm; acc += clampv((op.ratio * f + fm[k][j]) * (op.det * bend), -ny, ny) * toPh; acc -= std::floor(acc); if (acc >= 1) acc = 0; }
             op.ph = acc;
-            const Wave::Tab tab = k == 5 && q.fb > 0 ? fbWave(q.fb).tab(base * det, sr) : stdWave(0).tab(100, sr);
+            const Wave::Tab tab = k == 5 && q.fb > 0 ? fbWave(q.fb).tab((op.tabRatio * f) * (op.tabDet * bend), sr) : stdWave(0).tab(100, sr);
             for (int j = 0; j < n; j++) s[j] = Wave::read(tab, ph[j]);
+            if (k == 5 && q.xf.left > 0) { const Wave::Tab was = q.oldFb > 0 ? fbWave(q.oldFb).tab((op.tabRatio * f) * (op.tabDet * bend), sr) : stdWave(0).tab(100, sr); for (int j = 0; j < n; j++) s[j] += (Wave::read(was, ph[j]) - s[j]) * q.xf.old(j); }
             Env& eg = op.eg; if (std::abs(susTo - eg.s) < 1e-6f) eg.s = susTo;
             for (int j = 0; j < n; j++) {   // a moved sustain level takes effect at once, not only as fast as the decay
                 const float ds = (susTo - eg.s) * sm; eg.s += ds;
@@ -107,10 +134,9 @@ public:
                 for (int t = 0; t < k; t++) if (to >> t & 1) for (int j = 0; j < n; j++) fm[t][j] += s[j];
             }
         }
-        if (!q.released) { q.sustains = false; for (int k = 0; k < kOps; k++) if ((q.act & a.car) >> k & 1) q.sustains |= q.op[k].eg.s > .0004f; }
         bool alive = q.act != 0;
         if (!q.sustains) { if (q.natural < n) { std::fill(l + std::max<int64_t>(0, q.natural), l + n, 0.f); alive = false; } q.natural -= n; }   // hard stop as in the web version
-        std::copy(l, l + n, r);
+        std::copy(l, l + n, r); q.xf.advance(n); q.age += n;
         return alive;
     }
 };

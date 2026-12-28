@@ -1,4 +1,6 @@
+#include <map>
 #include "Session.h"
+#include "tk/archive.h"
 #include "tk/stems.h"
 namespace ui {
 juce::String str(const std::string& s) { return juce::String::fromUTF8(s.data(), (int)s.size()); }
@@ -7,7 +9,7 @@ std::pair<float, float> Peaks::range(int a, int b) const {
     if (levels.empty() || b <= a) return { 0, 0 }; size_t l = 0; int step = kStep; while (l + 1 < levels.size() && (b - a) >= step * 8) { l++; step *= 4; }
     const auto& v = levels[l]; const int i0 = juce::jlimit(0, (int)v.size(), a / step), i1 = juce::jlimit(0, (int)v.size(), (b + step - 1) / step); std::pair<float, float> r { 0, 0 }; for (int i = i0; i < i1; i++) { r.first = std::min(r.first, v[(size_t)i].first); r.second = std::max(r.second, v[(size_t)i].second); } return r;
 }
-Session::Session() { formats.registerBasicFormats(); cur = saved = tk::Project::empty(); fixState(); startTimer(25); }
+Session::Session() { formats.registerBasicFormats(); installDecoder(); cur = saved = tk::Project::empty(); fixState(); startTimer(25); }
 Session::~Session() { stopTimer(); }
 void Session::notify(uint32_t w) { listeners.call([w](Listener& l) { l.changed(w); }); }
 void Session::set(tk::ProjectPtr n, uint32_t w) { cur = std::move(n); fixState(); stale = true; if (juce::Time::getMillisecondCounter() - flushed > 25) flush(); notify(w); }
@@ -23,6 +25,11 @@ void Session::Gesture::cancel() { if (over) return; over = true; if (s.active ==
 Session::Gesture::~Gesture() { commit(); }
 void Session::Gesture::commit() { if (s.active == this) s.active = nullptr; if (over) return; over = true; if (s.cur == begin) return; if (*s.cur == *begin) return s.set(begin, touched);   // dragged away and back: no undo step, redo stays
     s.undos.emplace_back(label, begin); if (s.undos.size() > 300) s.undos.erase(s.undos.begin()); s.redos.clear(); s.notify(State); }
+void Session::amend(uint32_t w, const std::function<void(tk::Project&)>& f) {
+    std::map<tk::ProjectPtr, tk::ProjectPtr> done;   // states appear several times: keep them the same object
+    auto fix = [&](tk::ProjectPtr& p) { auto& q = done[p]; if (!q) { auto n = std::make_shared<tk::Project>(*p); f(*n); q = *n == *p ? p : tk::ProjectPtr(n); } p = q; };
+    for (auto& u : undos) fix(u.second); for (auto& u : redos) fix(u.second); if (active) fix(active->begin); auto n = cur; fix(n); if (n != cur) set(n, w);
+}
 void Session::undo() { if (active) return active->cancel(); if (undos.empty()) return; auto u = undos.back(); undos.pop_back(); redos.emplace_back(u.first, cur); set(u.second, Whole); }
 void Session::redo() { if (active || redos.empty()) return; auto u = redos.back(); redos.pop_back(); undos.emplace_back(u.first, cur); set(u.second, Whole); }
 juce::String Session::undoLabel() const { return undos.empty() ? juce::String() : undos.back().first; } juce::String Session::redoLabel() const { return redos.empty() ? juce::String() : redos.back().first; }
@@ -30,23 +37,47 @@ void Session::fixState() {
     auto& q = *cur; if (channel(ui.channel) < 0) ui.channel = q.channels.empty() ? "" : q.channels[0].id; if (pattern(ui.pattern) < 0) ui.pattern = q.patterns.empty() ? "" : q.patterns[0].id; if (ui.insert >= (int)q.inserts.size()) ui.insert = 0;
     const auto& s = ui.source; const bool ok = s.type == tk::PClip::Pattern ? pattern(s.id) >= 0 : s.type == tk::PClip::Auto ? autom(s.id) >= 0 : q.sample(s.id) != nullptr; if (!ok) ui.source = { tk::PClip::Pattern, ui.pattern };
 }
-void Session::open(tk::ProjectPtr n, const juce::File& f) { if (active) active->cancel(); stop(); allNotesOff(); undos.clear(); redos.clear(); saved = n; path = f; peakCache.clear(); ui.channel.clear(); ui.pattern.clear(); ui.source = {}; ui.insert = std::min(1, (int)n->inserts.size() - 1); ui.song = !n->clips.empty(); set(n, Whole); flush(); seek(0); }
-bool Session::openFile(const juce::File& f) { try { open(tk::Project::loadFile(utf8(f.getFullPathName())), f); return true; } catch (const std::exception& e) { toast(str(e.what())); return false; } }
-bool Session::saveFile(const juce::File& f) { try { cur->saveFile(utf8(f.getFullPathName())); saved = cur; path = f; notify(State); return true; } catch (const std::exception& e) { toast(str(e.what())); return false; } }
-tk::Audio Session::decode(const juce::File& f) {
-    std::unique_ptr<juce::AudioFormatReader> r(formats.createReaderFor(f)); if (!r || r->lengthInSamples <= 0) throw std::runtime_error(utf8("Dieses Audioformat kann hier nicht gelesen werden: "_u + f.getFileName())); if (r->lengthInSamples > 48000LL * 3600) throw std::runtime_error(utf8("Die Datei ist länger als eine Stunde: "_u + f.getFileName()));
+void Session::open(tk::ProjectPtr n, const juce::File& f) { if (active) active->cancel(); stop(); allNotesOff(); undos.clear(); redos.clear(); docs++; saved = n; path = f; peakCache.clear(); ui.channel.clear(); ui.pattern.clear(); ui.source = {}; ui.insert = std::min(1, (int)n->inserts.size() - 1); ui.song = !n->clips.empty(); set(n, Whole); flush(); seek(0); }
+bool Session::openFile(const juce::File& f) {
+    try {
+        tk::LoadReport r; auto p = tk::Project::loadFile(utf8(f.getFullPathName()), &r); if (r.lost.empty()) { open(std::move(p), f); return true; }
+        // rescued: no file and unsaved, so that saving asks for a new name and never replaces the damaged original
+        open(std::move(p), {}); saved = nullptr; notify(State); juce::StringArray l; for (auto& x : r.lost) l.add(str(x)); if (l.size() > 12) { const int n = l.size() - 11; l.removeRange(11, n); l.add("und "_u + juce::String(n) + " weitere"); }
+        const auto text = "Die Datei „"_u + f.getFileName() + "“ ist beschädigt. Alles Lesbare wurde geöffnet, das hier fehlt:\n\n"_u + l.joinIntoString("\n") + "\n\nBeim Speichern wählst du einen neuen Namen, die beschädigte Datei bleibt unverändert."_u; if (warn) warn("Projekt teilweise gerettet"_u, text); else toast(text); return true;
+    } catch (const std::exception& e) { toast(str(e.what())); return false; }
+}
+bool Session::saveFile(const juce::File& f) { try { const auto p = settled(); p->saveFile(utf8(f.getFullPathName())); saved = p; path = f; notify(State); return true; } catch (const std::exception& e) { toast(str(e.what())); return false; } }
+namespace {
+tk::Audio readAll(std::unique_ptr<juce::AudioFormatReader> r, const juce::String& name) {
+    if (!r || r->lengthInSamples <= 0) throw std::runtime_error(utf8("Dieses Audioformat kann hier nicht gelesen werden: "_u + name)); if (r->lengthInSamples > 48000LL * 3600) throw std::runtime_error(utf8("Die Datei ist länger als eine Stunde: "_u + name));
     juce::AudioBuffer<float> b(2, (int)r->lengthInSamples); r->read(&b, 0, b.getNumSamples(), 0, true, true); tk::Audio a; a.sampleRate = r->sampleRate; a.l.assign(b.getReadPointer(0), b.getReadPointer(0) + b.getNumSamples()); if (r->numChannels > 1) a.r.assign(b.getReadPointer(1), b.getReadPointer(1) + b.getNumSamples()); else a.r = a.l; return a;
 }
+/** archives hold the original files of imported songs: decode them the same way as the import does. Called from several threads */
+tk::Audio decodeBytes(const std::vector<uint8_t>& d, const std::string&) { juce::AudioFormatManager m; m.registerBasicFormats(); return readAll(std::unique_ptr<juce::AudioFormatReader>(m.createReaderFor(std::make_unique<juce::MemoryInputStream>(d.data(), d.size(), false))), "Song im Projekt"); }
+}
+tk::ProjectPtr Session::newProject() { auto p = std::make_shared<tk::Project>(*tk::Project::empty()); if (auto f = tk::ops::newFx("limiter"); !f.type.empty() && !p->inserts.empty() && !p->inserts[0].fx.empty()) p->inserts[0].fx.back() = std::move(f); return p; }
+void Session::installDecoder() { tk::setAudioDecoder(decodeBytes); }
+tk::Audio Session::decode(const juce::File& f) { return readAll(std::unique_ptr<juce::AudioFormatReader>(formats.createReaderFor(f)), f.getFileName()); }
+std::shared_ptr<tk::Sample> loadSample(const juce::File& f) {
+    auto s = std::make_shared<tk::Sample>(); tk::Audio a; bool done = false;
+    // compressed songs stay in the project as they are; WAV and AIFF pack better with the archive's own codec. They are decoded from the very bytes that are kept,
+    // by the same function that will open the project later: the content decides, not the file name
+    if (f.hasFileExtension("mp3;m4a;aac;mp4;ogg;oga;wma;flac") && f.getSize() < (juce::int64)1 << 30) {
+        juce::MemoryBlock raw; if (f.loadFileAsData(raw) && raw.getSize() > 0) { const auto* p = static_cast<const uint8_t*>(raw.getData()); auto bytes = std::make_shared<const std::vector<uint8_t>>(p, p + raw.getSize()); const auto type = utf8(f.getFileExtension().substring(1).toLowerCase()); try { a = decodeBytes(*bytes, type); s->file = std::move(bytes); s->fileType = type; done = true; } catch (const std::exception&) {} }   // readable only as a file: the audio itself is stored
+    }
+    if (!done) { juce::AudioFormatManager m; m.registerBasicFormats(); a = readAll(std::unique_ptr<juce::AudioFormatReader>(m.createReaderFor(f)), f.getFileName()); }
+    s->id = tk::ops::freshId("s"); s->name = utf8(f.getFileNameWithoutExtension()); s->sampleRate = a.sampleRate; const bool mono = a.l == a.r; s->ch[0] = std::move(a.l); if (!mono) s->ch[1] = std::move(a.r); return s;
+}
 std::string Session::importAudio(const juce::File& f) {
-    try { auto a = decode(f); auto s = std::make_shared<tk::Sample>(); s->id = tk::ops::freshId("s"); s->name = utf8(f.getFileNameWithoutExtension()); s->sampleRate = a.sampleRate; const bool mono = a.l == a.r; s->ch[0] = std::move(a.l); if (!mono) s->ch[1] = std::move(a.r); std::string id; edit("Sample importieren", Samples, [&](tk::Project& q) { id = tk::ops::addSample(q, s); }); return id; }
+    try { const auto s = loadSample(f); std::string id; edit("Sample importieren", Samples, [&](tk::Project& q) { id = tk::ops::addSample(q, s); }); return id; }
     catch (const std::exception& e) { toast(str(e.what())); return {}; }
 }
 bool Session::importStems(const juce::Array<juce::File>& list, double t) {
     try {
         std::vector<std::string> paths; for (auto& f : list) paths.push_back(utf8(f.getFullPathName()));
         auto parts = tk::readStems(paths, [this](const std::vector<uint8_t>& aac) { juce::TemporaryFile x(".aac"); x.getFile().replaceWithData(aac.data(), aac.size()); try { return decode(x.getFile()); } catch (const std::exception&) { throw std::runtime_error("Der Ton in .stem.mp4 (AAC) kann hier noch nicht gelesen werden. Bitte einzelne WAV-Dateien verwenden."); } }, [this](const std::string& x) { return decode(juce::File(str(x))); });
-        const auto n = parts.size(); edit("Stems importieren", Playlist | Mixer | Samples, [&](tk::Project& q) { const auto old = q.clips.size(); q = *tk::addStems(q, std::move(parts), t); for (size_t i = old; i < q.clips.size(); i++) { auto& c = q.clips[i]; if (!c.uid) c.uid = tk::newUid(); auto& tr = q.tracks[(size_t)c.track]; const auto& m = q.inserts[(size_t)c.insert]; tr.name = m.name; tr.color = q.inserts[(size_t)c.insert].color = c.color = tk::ops::kPalette[(i - old) * 3 % 10]; } });
-        setSong(true); toast(juce::String((int)n) + " Stems importiert"); return true;
+        const auto n = parts.size(); std::vector<int64_t> made; edit("Stems importieren", Playlist | Mixer | Samples, [&](tk::Project& q) { const auto old = q.clips.size(); q = *tk::addStems(q, std::move(parts), t); for (size_t i = old; i < q.clips.size(); i++) { auto& c = q.clips[i]; if (!c.uid) c.uid = tk::newUid(); auto& tr = q.tracks[(size_t)c.track]; const auto& m = q.inserts[(size_t)c.insert]; tr.name = m.name; tr.color = q.inserts[(size_t)c.insert].color = c.color = tk::ops::kPalette[(i - old) * 3 % 10]; made.push_back(c.uid); } const auto g = tk::ops::freshId("g"); if (made.size() > 1) for (size_t i = old; i < q.clips.size(); i++) q.clips[i].group = g; });
+        if (stemsPlaced) stemsPlaced(made, list.size() == 1 ? list[0] : juce::File()); setSong(true); toast(juce::String((int)n) + " Stems importiert"); return true;
     } catch (const std::exception& e) { toast(str(e.what())); return false; }
 }
 std::shared_ptr<const Peaks> Session::peaks(const std::string& id) {

@@ -11,7 +11,8 @@ struct SynthVoice {
     float key = 60, vel = .8f, velGain = 1, pan = 0, pl = 1, pr = 1;
     // log2 frequency glide
     float lf = 0, lfTo = 0, lfInc = 0; int lfLeft = 0;
-    Env amp, fenv; int gateLeft = -1; bool own = false, keep = false; /* keep: sustain was faded while held, so silence does not end the voice */ Svf f[2]; float fKeyMul = 1; int fType = 5; float fAmt = 0; float hz = 0; bool fresh = true;   // hz: held for a control chunk; fresh: recompute now
+    Env amp, fenv; int gateLeft = -1, gateLen = 0;   /* own envelopes: frames until the gate closes, and the whole time from note off */ bool own = false, keep = false; /* keep: sustain was faded while held, so silence does not end the voice */ Svf f[2]; float fKeyMul = 1; int fType = 5; float fAmt = 0; float hz = 0; bool fresh = true;   // hz: held for a control chunk; fresh: recompute now
+    Svf g[2]; int gType = 5, xfade = 0;   // filter type changed on a sounding note: the old filter g runs out over xfade frames
     float freq() const { return std::exp2(lf); }
 };
 /** per-chunk information for renderVoice */
@@ -48,9 +49,11 @@ protected:
     float lfoVal = 0;                                    // raw LFO, -1..1, current chunk
 private:
     void updateFilter(SynthVoice&, float detuneCents);
+    void changeFilter(SynthVoice&, int type);
+    int gateFrames(float release) const;
     struct Ids { int a, d, s, r, fType, fCut, fRes, fEnv, fKey, fA, fD, fS, fR, lfoShape, lfoRate, lfoPitch, lfoCut, lfoAmp, mono, glide, drive, chorus, level; } I;
     float trim; int poly; Lfo lfo; Smooth sSus, sFEnv, sFSus, sKey; bool timesChanged = false;   // envelope settings that follow a fade on sounding notes
-    Smooth sCut, sRes, sLevel, sAmp, sDry, sPre, sWet, sCh, sPitch; float pitchTarget = 0; int last = -1; float lastLf = 0; int64_t tailLeft = 0, tailLen = 0;
+    Smooth sCut, sRes, sLevel, sAmp, sLfoCut, sDry, sPre, sWet, sCh, sPitch; float pitchTarget = 0; int last = -1; float lastLf = 0; int64_t tailLeft = 0, tailLen = 0;
     int grid = 0; float bend = 0, cutMod = 0, amp = 0, cm0[2] = {}, cm1[2] = {};                     // position inside the control chunk and the values held for it
     Oversampler osU[2], osD[2]; Delay ch[2]; Lfo cl[2]; Svf chHp;
 };

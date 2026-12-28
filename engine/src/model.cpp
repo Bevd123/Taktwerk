@@ -1,4 +1,5 @@
 // Project JSON -> tk::Project. Mirrors loadProject()/importFile() of the web version.
+#include "tk/archive.h"
 #include "tk/dsp.h"
 #include "tk/model.h"
 #include "json.hpp"
@@ -6,8 +7,10 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <stdexcept>
+#include <unordered_map>
 
 namespace tk {
 namespace {
@@ -15,7 +18,7 @@ using nlohmann::json;
 
 // far above real projects, low enough that loading a hostile file stays cheap
 constexpr size_t kMaxChannels = 2000, kMaxPatterns = 10000, kMaxNoteLists = 2000000 /* channels x patterns */,
-    kMaxNotes = 2000000, kMaxClips = 100000, kMaxAutos = 10000, kMaxPoints = 1000000, kMaxTracks = 10000;
+    kMaxNotes = 2000000, kMaxClips = 100000, kMaxAutos = 10000, kMaxPoints = 1000000, kMaxTracks = 10000, kMaxSongs = 10000, kMaxMarks = 1000000, kMaxRecordBytes = 8000000;
 
 [[noreturn]] void broken(const std::string& what) { throw std::runtime_error("Die Projektdatei ist beschädigt: " + what); }
 
@@ -192,6 +195,15 @@ void readPatterns(const json& j, Project& P) {
     }
 }
 
+std::vector<PAutoPoint> readPoints(const json& list) {
+    std::vector<PAutoPoint> out;
+    for (const auto& q : list) {
+        object(q, "Ein Automationspunkt");
+        out.push_back({ num(q, "t", 0), numf(q, "v", .5, -1e6, 1e6), numf(q, "c", 0, -1, 1), flag(q, "hold"), flag(q, "smooth") });
+    }
+    return out;
+}
+
 void readAutos(const json& j, Project& P) {
     limit(arr(j, "autos").size(), kMaxAutos, "Automationen");
     size_t total = 0;
@@ -199,10 +211,7 @@ void readAutos(const json& j, Project& P) {
         object(a, "Eine Automation");
         limit(total += arr(a, "points").size(), kMaxPoints, "Automationspunkte");
         PAuto o { str(a, "id"), str(a, "name"), str(a, "target"), {}, num(a, "len", P.barTicks(), 0, 1e7), {}, str(a, "color") };
-        for (const auto& q : arr(a, "points")) {
-            object(q, "Ein Automationspunkt");
-            o.pts.push_back({ num(q, "t", 0), numf(q, "v", .5, -1e6, 1e6), numf(q, "c", 0, -1, 1), flag(q, "hold"), flag(q, "smooth") });
-        }
+        o.pts = readPoints(arr(a, "points"));
         std::stable_sort(o.pts.begin(), o.pts.end(), [](const PAutoPoint& x, const PAutoPoint& y) { return x.t < y.t; });
         P.autos.push_back(std::move(o));
     }
@@ -222,6 +231,7 @@ int findId(const IdIndex& ids, const std::string& id) {
 void readClips(const json& j, Project& P) {
     limit(arr(j, "clips").size(), kMaxClips, "Clips");
     const IdIndex patterns = indexIds(P.patterns), autos = indexIds(P.autos);
+    size_t points = 0, records = 0;
     for (const auto& c : arr(j, "clips")) {
         object(c, "Ein Clip");
         const std::string type = str(c, "type"), ref = str(c, "ref");
@@ -235,6 +245,13 @@ void readClips(const json& j, Project& P) {
         if (o.rate == 0) o.rate = 1;
         o.fadeIn = num(c, "fadeIn", 0, 0, 1e7); o.fadeOut = num(c, "fadeOut", 0, 0, 1e7); o.fadeShape = numi(c, "fadeShape", 0, 0, 1);
         o.stretch = flag(c, "stretch"); o.reverse = flag(c, "reverse"); o.insert = numi(c, "insert", 0, 0, 1000); o.uid = newUid(); o.color = str(c, "color");
+        o.warp = flag(c, "warp"); o.keepPitch = flag(c, "keepPitch", true); o.group = str(c, "group");
+        for (const auto& e : arr(c, "env")) {
+            object(e, "Eine Clip-Kurve");
+            const size_t n = arr(e, "points").size();
+            if (isRecord({ str(e, "p"), {} })) limit(records += n, kMaxRecordBytes, "Übergangsdaten"); else limit(points += n, kMaxPoints, "Automationspunkte");
+            ops::setEnv(o, str(e, "p"), readPoints(arr(e, "points")));
+        }
         P.clips.push_back(std::move(o));
     }
 }
@@ -264,6 +281,23 @@ void readInserts(const json& j, Project& P) {
     }
 }
 
+void readSongs(const json& j, Project& P) {
+    const auto& songs = obj(j, "songs");
+    limit(songs.size(), kMaxSongs, "Songs");
+    size_t marks = 0;
+    for (const auto& [id, v] : songs.items()) {
+        object(v, "Ein Song");
+        PSong s;
+        s.bpm = num(v, "bpm", 0); s.first = num(v, "first", 0); s.beatsPerBar = numi(v, "beatsPerBar", 4, 1, 32); s.root = numi(v, "root", -1, -1, 11); s.minor = flag(v, "minor");
+        s.gridSure = numf(v, "gridSure", 0, 0, 1); s.keySure = numf(v, "keySure", 0, 0, 1);
+        limit(marks += arr(v, "marks").size() + arr(v, "sections").size(), kMaxMarks, "Taktmarken");
+        for (const auto& m : arr(v, "marks"))
+            if (m.is_array() && m.size() == 2 && m[0].is_number() && m[1].is_number()) s.marks.push_back({ m[0].get<double>(), m[1].get<double>() });
+        for (const auto& q : arr(v, "sections")) { object(q, "Ein Songteil"); s.sections.push_back({ num(q, "beat", 0), str(q, "name") }); }
+        ops::setSong(P, id, std::move(s));
+    }
+}
+
 void readAudio(const json& j, Project& P) {
     const auto& meta = obj(j, "samples");
     for (const auto& [id, text] : obj(j, "audio").items()) {
@@ -272,7 +306,7 @@ void readAudio(const json& j, Project& P) {
         // one unreadable sample must not lose the whole project (the web version only warns)
         if (!text.is_string() || !base64(text.get_ref<const std::string&>(), bytes) || !decodeWav(bytes, *s)) continue;
         s->id = id; s->name = "Sample";
-        if (const auto m = meta.find(id); m != meta.end() && m->is_object()) s->name = str(*m, "name", s->name);
+        if (const auto m = meta.find(id); m != meta.end() && m->is_object()) { s->name = str(*m, "name", s->name); s->cat = str(*m, "cat"); s->bpm = numf(*m, "bpm", 0, 0, 1000); s->bars = numf(*m, "bars", 0, 0, 1e6); }
         P.samples[id] = std::move(s);
     }
 }
@@ -388,14 +422,17 @@ std::shared_ptr<const Project> Project::load(std::string_view text) {
         const auto& loop = obj(j, "loop");
         P->loopA = 0; P->loopB = 1536;
         if (!loop.is_null()) { P->loopOn = flag(loop, "on"); P->loopA = num(loop, "a", 0, 0, 1e7); P->loopB = num(loop, "b", 1536, 0, 1e7); }
+        readSongs(j, *P);
         readAudio(j, *P);
         for (auto& a : P->autos) a.addr = P->resolve(a.target);
     } catch (const json::exception& e) { broken(e.what()); }
     return P;
 }
 
-std::shared_ptr<const Project> Project::loadFile(const std::string& path) {
-    std::ifstream f(path, std::ios::binary);
+std::shared_ptr<const Project> Project::loadFile(const std::string& path, LoadReport* report) {
+    if (report) report->lost.clear();
+    if (isArchive(path)) return loadArchive(path, {}, report);
+    std::ifstream f(std::filesystem::path(std::u8string(path.begin(), path.end())), std::ios::binary);
     if (!f) throw std::runtime_error("Datei kann nicht gelesen werden: " + path);
     const std::string text((std::istreambuf_iterator<char>(f)), {});
     return load(text);

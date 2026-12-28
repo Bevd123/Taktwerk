@@ -13,9 +13,9 @@ int addSamplerChannel(tk::Project& q, const std::string& sid, const std::string&
     const int i = tk::ops::addChannel(q, "sampler"); if (i < 0) return i; auto& c = q.channels[(size_t)i]; c.name = name;
     auto v = juce::JSON::parse(str(c.data)); if (!v.getDynamicObject()) v = juce::var(new juce::DynamicObject); v.getDynamicObject()->setProperty("sample", str(sid)); c.data = utf8(juce::JSON::toString(v, true)); return i;
 }
-void addAudioClip(tk::Project& q, const std::string& sid, double t) {
-    const auto x = q.sample(sid); if (!x) return; tk::PClip c {}; c.type = tk::PClip::Audio; c.ref = -1; c.sample = sid; c.t = t; c.d = std::max(1.0, std::round(x->seconds() * q.tempo / 60 * tk::kPPQ)); c.gain = 1; c.rate = 1; c.uid = tk::newUid();
-    c.track = tk::ops::freeTrack(q, t, c.d); tk::ops::growTracks(q, c.track + 1); q.clips.push_back(std::move(c));
+int64_t addAudioClip(tk::Project& q, const std::string& sid, double t) {
+    const auto x = q.sample(sid); if (!x) return 0; tk::PClip c {}; c.type = tk::PClip::Audio; c.ref = -1; c.sample = sid; c.t = t; c.d = std::max(1.0, std::round(x->seconds() * q.tempo / 60 * tk::kPPQ)); c.gain = 1; c.rate = 1; c.uid = tk::newUid();
+    c.track = tk::ops::freeTrack(q, t, c.d); tk::ops::growTracks(q, c.track + 1); const auto uid = c.uid; q.clips.push_back(std::move(c)); return uid;
 }
 double playlistTick(const Session& s) { const double bar = s.p().barTicks(); return s.ui.song ? std::floor(s.tick() / bar) * bar : 0; }
 void addInstrument(Session& s, const std::string& type, int preset, bool replace) {
@@ -38,8 +38,8 @@ void addSampler(Session& s, const std::string& sid) {
     s.ui.channel = cid; s.uiChanged(); s.toast("Channel „"_u + str(x->name) + "“ hinzugefügt"_u);
 }
 void addToPlaylist(Session& s, const std::string& sid) {
-    const auto x = s.p().sample(sid); if (!x) return; const double t = playlistTick(s); s.edit("Audio-Clip einfügen"_u, Playlist, [&](tk::Project& q) { addAudioClip(q, sid, t); });
-    s.ui.source = { tk::PClip::Audio, sid }; s.uiChanged(); s.openView("playlist"); s.toast("„"_u + str(x->name) + "“ liegt in der Playlist"_u);
+    const auto x = s.p().sample(sid); if (!x) return; const double t = playlistTick(s); int64_t uid = 0; s.edit("Audio-Clip einfügen"_u, Playlist | Samples, [&](tk::Project& q) { uid = addAudioClip(q, sid, t); song::intoProject(q, uid); });
+    s.ui.source = { tk::PClip::Audio, sid }; s.uiChanged(); s.openView("playlist"); s.toast("„"_u + str(x->name) + "“ liegt in der Playlist"_u); song::placed(s, uid);
 }
 std::vector<juce::String> sampleUses(const tk::Project& p, const std::string& id) {
     const auto q = "\"" + id + "\""; std::vector<juce::String> out; for (auto& c : p.channels) if (c.data.find(q) != std::string::npos) out.push_back(str(c.name));
@@ -51,29 +51,26 @@ namespace {
 constexpr double kSong = 10;            // seconds: from here on a sample counts as a song and is analysed by itself
 const char* const kAudio = "*.wav;*.aif;*.aiff;*.flac;*.ogg;*.mp3;*.m4a;*.mp4";
 juce::String length(double t) { if (t < 1) return juce::String(juce::roundToInt(t * 1000)) + " ms"; if (t < 60) return juce::String(t, 2).replaceCharacter('.', ',') + " s"; const int n = juce::roundToInt(t); return juce::String(n / 60) + ":" + juce::String(n % 60).paddedLeft('0', 2); }
-juce::String describe(const SongInfo& i) {
-    if (!i.done) return "wird analysiert …"_u; juce::StringArray a; if (i.bpm > 0) a.add(juce::String(i.bpm, 2).trimCharactersAtEnd("0").trimCharactersAtEnd(".").replaceCharacter('.', ',') + " BPM");
-    if (i.key.root >= 0) a.add(str(tk::st::keyName(i.key)) + " " + str(tk::st::camelot(i.key))); a.add(length(i.seconds)); return a.joinIntoString(" · "_u);
-}
+juce::String describe(const SongInfo& i) { return i.done ? song::describe(i.song, i.seconds) : "wird analysiert …"_u; }
 juce::String fileId(const juce::File& f) { return "f:" + f.getFullPathName(); }
-juce::String fileKey(const juce::File& f) { return "info|" + f.getFullPathName() + "|" + juce::String(f.getLastModificationTime().toMilliseconds()); }
-tk::SamplePtr readFile(const juce::File& f, juce::AudioFormatManager& formats) {
-    std::unique_ptr<juce::AudioFormatReader> r(formats.createReaderFor(f)); if (!r || r->lengthInSamples <= 0 || r->lengthInSamples > 48000LL * 3600) return nullptr;
-    juce::AudioBuffer<float> b(2, (int)r->lengthInSamples); r->read(&b, 0, b.getNumSamples(), 0, true, true); auto s = std::make_shared<tk::Sample>(); s->name = utf8(f.getFileNameWithoutExtension()); s->sampleRate = r->sampleRate;
-    s->ch[0].assign(b.getReadPointer(0), b.getReadPointer(0) + b.getNumSamples()); if (r->numChannels > 1) { s->ch[1].assign(b.getReadPointer(1), b.getReadPointer(1) + b.getNumSamples()); if (s->ch[1] == s->ch[0]) s->ch[1].clear(); } return s;
+/** the one import path (Session's loadSample); null and the reason if the file cannot be read */
+tk::SamplePtr readFile(const juce::File& f, juce::String* why = nullptr) {
+    try { return loadSample(f); } catch (const std::exception& e) { if (why) *why = str(e.what()); return nullptr; }
 }
 }
 
 /** two background threads: one reads files (fast lane, for listening), one analyses and indexes */
 struct Browser::Worker {
-    struct Lane {
-        std::mutex m; std::condition_variable cv; std::deque<std::function<void()>> q; bool quit = false, running = false; std::thread t;
-        Lane() : t([this] { for (;;) { std::function<void()> f; { std::unique_lock l(m); running = false; cv.wait(l, [this] { return quit || !q.empty(); }); if (quit) return; f = std::move(q.front()); q.pop_front(); running = true; } try { f(); } catch (const std::exception&) {} } }) {}
-        ~Lane() { { std::lock_guard l(m); quit = true; } cv.notify_one(); t.join(); }
-        void post(std::function<void()> f) { { std::lock_guard l(m); q.push_back(std::move(f)); } cv.notify_one(); }
+    struct Lane : juce::Thread {
+        std::mutex m; std::deque<std::function<void()>> q; std::atomic<bool> running { false };
+        explicit Lane(Priority p) : Thread("Browser") { startThread(p); }
+        ~Lane() override { signalThreadShouldExit(); notify(); stopThread(60000); }
+        void run() override { while (!threadShouldExit()) { std::function<void()> f; { std::lock_guard l(m); if (!q.empty()) { f = std::move(q.front()); q.pop_front(); running = true; } else running = false; } if (!f) { wait(-1); continue; } try { f(); } catch (const std::exception&) {} } }
+        void post(std::function<void()> f) { { std::lock_guard l(m); q.push_back(std::move(f)); running = true; } notify(); }
         bool busy() { std::lock_guard l(m); return running || !q.empty(); }
     };
-    std::atomic<bool> stop { false }; Lane files, analysis; ~Worker() { stop = true; }
+    std::atomic<bool> stop { false }, stopFolder { false }; std::atomic<int> done { 0 }, total { 0 };
+    Lane files { juce::Thread::Priority::normal }, analysis { juce::Thread::Priority::low }, folder { juce::Thread::Priority::background }; ~Worker() { stop = true; stopFolder = true; }
 };
 
 struct Browser::Wave final : juce::Component {
@@ -154,10 +151,14 @@ Browser::Browser(Session& x, const juce::File& settings) : View(x) {
     for (auto& v : lines("open")) opened.insert(v); if (!props->containsKey("open")) opened = { "project", "project/channels" }; for (auto& v : lines("fav")) favs.insert(v); dirs = lines("folders"); autoPlay = props->getBoolValue("auto", true); onlyFav = props->getBoolValue("onlyFav", false);
     demos = juce::File(str(tk::assetsDir())).getChildFile("demos").findChildFiles(juce::File::findFiles, false, "*.json"); demos.sort();
     for (auto& f : demos) { const auto v = juce::JSON::parse(f.loadFileAsString()); demoTitles.add(v.getProperty("title", f.getFileNameWithoutExtension()).toString()); }
+    order = (Sort)juce::jlimit(0, 3, props->getIntValue("sort", 0)); song::followTempo = props->getBoolValue("followTempo", true);
+    song::cache().open(settingsFile.getSiblingFile(settingsFile.getFileNameWithoutExtension() + "-songs.json"));
     worker = std::make_unique<Worker>();
     search.setTextToShowWhenEmpty("Suchen", col::ink3); search.setFont(font(13)); search.setTitle("Browser durchsuchen"); search.setIndents(8, 5); search.onTextChange = [this] { query = search.getText().trim(); rebuild(); }; search.onEscapeKey = [this] { search.setText({}, true); grabKeyboardFocus(); }; search.onReturnKey = [this] { grabKeyboardFocus(); step(1); }; addAndMakeVisible(search);
     auto btn = [this](std::unique_ptr<Btn>& b, const char* ic, const juce::String& t, const juce::String& tip, std::function<void()> f) { b = std::make_unique<Btn>(ic, t, tip, std::move(f)); b->ghost = true; b->onColour = col::btnHi; addAndMakeVisible(*b); };
     btn(stemsB, "import", "Stems", "Stems importieren: eine .stem.mp4 oder mehrere Audiodateien", [this] { chooseFiles(true); }); stemsB->ghost = false;
+    btn(viewB, "menu", "", "Sortieren, Passt zu, Songs", [this] { viewMenu().showMenuAsync(juce::PopupMenu::Options().withTargetComponent(viewB.get())); });
+    btn(stopB, "close", "", "Analyse abbrechen", [this] { cancelFolder(); }); stopB->setVisible(false);
     btn(favB, "star", "", "Nur Favoriten", [this] { setOnlyFavourites(!onlyFav); }); favB->setToggleState(onlyFav, juce::dontSendNotification);
     btn(playB, "play", "", "Vorhören"_u, [this] { playing ? stopPlaying() : play(0); });
     btn(autoB, nullptr, "Auto", "Beim Anklicken automatisch vorhören"_u, [this] { autoPlay = !autoPlay; autoB->setToggleState(autoPlay, juce::dontSendNotification); save(); }); autoB->setToggleState(autoPlay, juce::dontSendNotification);
@@ -167,24 +168,27 @@ Browser::Browser(Session& x, const juce::File& settings) : View(x) {
     wave = std::make_unique<Wave>(*this); addChildComponent(*wave);
     indexFolders(); setSize(236, 700); rebuild();
 }
-Browser::~Browser() { worker.reset(); if (playing && s.stopPreview) s.stopPreview(); save(); }
+Browser::~Browser() { stopTimer(); worker.reset(); song::stopJobs(); if (playing && s.stopPreview) s.stopPreview(); save(); song::cache().flush(); }
 juce::Component& Browser::treeArea() { return *tree; }
 int Browser::rowY(const juce::String& id) const { const auto* r = find(id); return r ? r->y + r->h / 2 : -1; }
 void Browser::save() {
     auto join = [](const std::set<juce::String>& v) { juce::StringArray a; for (auto& x : v) a.add(x); return a.joinIntoString("\n"); };
-    props->setValue("open", join(opened)); props->setValue("fav", join(favs)); props->setValue("folders", dirs.joinIntoString("\n")); props->setValue("auto", autoPlay); props->setValue("onlyFav", onlyFav); props->saveIfNeeded();
+    props->setValue("open", join(opened)); props->setValue("fav", join(favs)); props->setValue("folders", dirs.joinIntoString("\n")); props->setValue("auto", autoPlay); props->setValue("onlyFav", onlyFav); props->setValue("sort", (int)order); props->setValue("followTempo", song::followTempo); props->saveIfNeeded();
 }
 void Browser::resized() {
-    auto r = getLocalBounds(); auto h = r.removeFromTop(34).reduced(5, 4); favB->setBounds(h.removeFromRight(28)); h.removeFromRight(3); stemsB->setBounds(h.removeFromRight(getWidth() < 210 ? 30 : stemsB->idealWidth())); stemsB->setButtonText(getWidth() < 210 ? "" : "Stems"); h.removeFromRight(3); search.setBounds(h);
+    auto r = getLocalBounds(); auto h = r.removeFromTop(34).reduced(5, 4); viewB->setBounds(h.removeFromRight(26)); favB->setBounds(h.removeFromRight(26)); h.removeFromRight(3); stemsB->setBounds(h.removeFromRight(getWidth() < 240 ? 28 : stemsB->idealWidth())); stemsB->setButtonText(getWidth() < 240 ? "" : "Stems"); h.removeFromRight(3); search.setBounds(h);
     const bool show = preview != nullptr || pendingLoad.isNotEmpty(); for (juce::Component* c : { (juce::Component*)wave.get(), (juce::Component*)playB.get(), (juce::Component*)autoB.get(), (juce::Component*)editB.get(), (juce::Component*)useB.get() }) c->setVisible(show); editB->setVisible(show && openSampleEditorHook != nullptr);
     foot = show ? r.removeFromBottom(108) : juce::Rectangle<int>();
     if (show) { auto f = foot.reduced(6, 5); wave->setBounds(f.removeFromTop(44)); f.removeFromTop(2); f.removeFromTop(26); auto b = f.removeFromTop(24); playB->setBounds(b.removeFromLeft(28)); useB->setBounds(b.removeFromRight(28)); if (editB->isVisible()) editB->setBounds(b.removeFromRight(28)); b.removeFromRight(4); autoB->setBounds(b.removeFromRight(autoB->idealWidth())); }
+    const bool folder = worker && worker->total > 0; strip = folder ? r.removeFromBottom(26) : juce::Rectangle<int>(); stopB->setVisible(folder); if (folder) stopB->setBounds(strip.withLeft(strip.getRight() - 28).reduced(3));
     port->setBounds(r); const int w = port->getMaximumVisibleWidth(); tree->setSize(w, std::max(port->getHeight(), list.empty() ? 0 : list.back().y + list.back().h + 10)); tree->setSize(port->getMaximumVisibleWidth(), tree->getHeight());
 }
 void Browser::paint(juce::Graphics& g) {
-    g.fillAll(col::panel); if (!foot.isEmpty()) { g.setColour(col::panel2); g.fillRect(foot); g.setColour(col::line); g.fillRect(foot.withHeight(1));
+    g.fillAll(col::panel);
+    if (!strip.isEmpty()) { const int done = worker->done, total = std::max(1, (int)worker->total); g.setColour(col::panel2); g.fillRect(strip); g.setColour(col::cool.withAlpha(.25f)); g.fillRect(strip.withWidth(strip.getWidth() * done / total)); g.setColour(col::ink); g.setFont(cond(12)); g.drawText("Analyse " + juce::String(done) + "/" + juce::String(total), strip.reduced(8, 0), juce::Justification::centredLeft, true); }
+    if (!foot.isEmpty()) { g.setColour(col::panel2); g.fillRect(foot); g.setColour(col::line); g.fillRect(foot.withHeight(1));
         auto t = foot.reduced(8, 5).withTrimmedTop(46).withHeight(26); const auto* r = find(shown); const auto it = infos.find(shown); juce::String name = preview ? str(preview->name) : r ? r->label : juce::String();
-        g.setColour(col::ink); g.setFont(cond(12.5f, true)); g.drawText(name, t.removeFromTop(13), juce::Justification::centredLeft, true); g.setColour(col::ink2); g.setFont(cond(12)); g.drawText(it != infos.end() ? describe(it->second) : preview ? length(preview->seconds()) : juce::String(), t, juce::Justification::centredLeft, true); }
+        g.setColour(col::ink); g.setFont(cond(12.5f, true)); g.drawText(name, t.removeFromTop(13), juce::Justification::centredLeft, true); g.setColour(col::ink2); g.setFont(cond(12)); const auto known = r ? songOf(*r) : std::optional<SongInfo>(); g.drawText(known ? describe(*known) : it != infos.end() ? describe(it->second) : preview ? length(preview->seconds()) : juce::String(), t, juce::Justification::centredLeft, true); }
 }
 
 /* ---------- tree model ---------- */
@@ -217,8 +221,17 @@ Row autoRow(const tk::PAuto& c) { auto r = row("pa:" + str(c.id), str(c.name), K
 
 /** length, and tempo and key of songs; sample rows ask for it */
 void Browser::leafInfo(Row& r) {
-    if (r.kind == Kind::Sample) { const auto x = s.p().sample(r.ref); if (!x || s.p().samples.count(r.ref) == 0) return; if (x->seconds() >= kSong) { analyse(r.id); if (auto i = infos.find(r.id); i != infos.end()) r.sub = describe(i->second); } else r.note = r.note.isEmpty() ? length(x->seconds()) : r.note; }
-    else if (r.kind == Kind::File) { const juce::File f(str(r.ref)); if (auto i = infos.find(r.id); i != infos.end()) r.sub = describe(i->second); else if (props->containsKey(fileKey(f))) { analyse(r.id); r.sub = describe(infos[r.id]); } }
+    if (r.kind == Kind::Sample) {
+        const auto x = s.p().sample(r.ref); if (!x || s.p().samples.count(r.ref) == 0) return;
+        if (x->seconds() < kSong) { if (r.note.isEmpty()) r.note = length(x->seconds()); return; }
+        analyse(r.id); if (const auto i = songOf(r)) r.sub = describe(*i);
+    } else if (r.kind == Kind::File) { if (song::cache().find(juce::File(str(r.ref)))) analyse(r.id); if (const auto i = songOf(r)) r.sub = describe(*i); }
+}
+/** what is known about a sample or file row; a grid edited in the project wins over the analysis */
+std::optional<SongInfo> Browser::songOf(const Row& r) const {
+    std::optional<SongInfo> out; if (auto i = infos.find(r.id); i != infos.end()) out = i->second;
+    if (r.kind == Kind::Sample) if (auto g = s.p().songs.find(r.ref); g != s.p().songs.end()) if (const auto x = s.p().sample(r.ref)) { SongInfo v; v.done = true; v.reliable = g->second.gridSure >= song::kSureGrid; v.song = g->second; v.seconds = x->seconds(); v.bpm = v.song.bpm; v.downbeat = v.song.first; v.key = { v.song.root, v.song.minor, v.song.keySure }; out = v; }
+    return out;
 }
 void Browser::everything(std::vector<Row>& out) {
     const auto& p = s.p(); auto add = [&](Row r, const juce::String& note) { r.note = note; r.kids = false; out.push_back(std::move(r)); };
@@ -253,12 +266,15 @@ void Browser::build(std::vector<Row>& out) {
     if (add(group("inst", "Instrumente", "keys"), 0)) { std::string cat; bool open = false; for (auto* d : instruments()) { if (d->cat != cat) { cat = d->cat; open = add(group("inst/" + str(cat), str(cat)), 1); } if (open) add(instrumentRow(*d), 2); } }
     if (add(group("fx", "Effekte", "fx"), 0)) { std::string cat; bool open = false; for (auto* d : effects()) { if (d->cat != cat) { cat = d->cat; open = add(group("fx/" + str(cat), str(cat)), 1); } if (open && add(effectRow(*d), 2)) for (int i = 0; i < (int)d->presets.size(); i++) add(presetRow(*d, i, true), 3); } }
     if (add(group("samples", "Samples", "wave"), 0)) { juce::StringArray cats; for (auto& b : builtins()) cats.addIfNotAlreadyThere(b.cat); for (auto& c : cats) { int n = 0; for (auto& b : builtins()) n += b.cat == c; if (add(group("samples/" + c, c, nullptr, juce::String(n)), 1)) for (auto& b : builtins()) if (b.cat == c) add(sampleRow(b.id, b.name), 2); } }
-    if (add(group("user", "Eigene Samples", "import", juce::String((int)p.samples.size())), 0)) { if (p.samples.empty()) hintRow("user/hint", "Audiodateien hierher ziehen oder mit + importieren", 1); else for (auto& [id, x] : userSamples(p)) add(sampleRow(str(id), str(x->name)), 1); }
+    if (add(group("user", "Eigene Samples", "import", juce::String((int)p.samples.size())), 0)) { if (p.samples.empty()) hintRow("user/hint", "Audiodateien hierher ziehen oder mit + importieren", 1); else { std::vector<Row> own; for (auto& [id, x] : userSamples(p)) own.push_back(sampleRow(str(id), str(x->name))); if (order != Sort::Name) for (auto& r : own) leafInfo(r); arrange(own); for (auto& r : own) add(r, 1); } }
     if (add(group("computer", "Computer", "save", juce::String(dirs.size())), 0)) {
         if (dirs.isEmpty()) hintRow("computer/hint", "Mit + einen Musikordner hinzufügen", 1);
         std::function<void(const juce::File&, int)> walk = [&](const juce::File& d, int depth) {
             const auto& l = listing(d); if (l.isEmpty()) hintRow("empty:" + d.getFullPathName(), d.isDirectory() ? "Keine Audiodateien" : "Ordner nicht gefunden", depth);
-            int n = 0; for (auto& f : l) { if (++n > 2000) { hintRow("more:" + d.getFullPathName(), "Weitere Dateien findet die Suche", depth); break; } if (f.isDirectory()) { auto r = row("dir:" + f.getFullPathName(), f.getFileName(), Kind::Folder, "open", utf8(f.getFullPathName())); r.kids = true; if (add(r, depth)) walk(f, depth + 1); } else add(fileRow(f), depth); }
+            std::vector<Row> here; int n = 0; bool more = false; for (auto& f : l) { if (++n > 2000) { more = true; break; } if (f.isDirectory()) { auto r = row("dir:" + f.getFullPathName(), f.getFileName(), Kind::Folder, "open", utf8(f.getFullPathName())); r.kids = true; here.push_back(r); } else here.push_back(fileRow(f)); }
+            if (order != Sort::Name) for (auto& r : here) if (r.kind == Kind::File) leafInfo(r); arrange(here);
+            for (auto& r : here) if (add(r, depth) && r.kind == Kind::Folder) walk(juce::File(str(r.ref)), depth + 1);
+            if (more) hintRow("more:" + d.getFullPathName(), "Weitere Dateien findet die Suche", depth);
         };
         for (auto& path : dirs) { const juce::File d(path); auto r = row("dir:" + path, d.getFileName().isEmpty() ? path : d.getFileName(), Kind::Folder, "open", utf8(path)); r.kids = true; if (add(r, 1)) walk(d, 2); }
     }
@@ -266,20 +282,21 @@ void Browser::build(std::vector<Row>& out) {
 }
 void Browser::rebuild() {
     std::vector<Row> out;
-    if (query.isNotEmpty() || onlyFav) {
+    if (matchMode && query.isEmpty() && !onlyFav) ranked(out);
+    else if (query.isNotEmpty() || onlyFav) {
         std::vector<Row> all; everything(all); juce::StringArray words; words.addTokens(query.toLowerCase(), " ", "");
         for (auto& r : all) { if (onlyFav && !favs.count(r.id)) continue; const auto hay = (r.label + " " + r.note).toLowerCase(); bool ok = true; for (auto& w : words) ok = ok && hay.contains(w); if (!ok) continue; r.fav = favs.count(r.id) > 0; if (r.kind == Kind::Sample || r.kind == Kind::File) leafInfo(r); out.push_back(r); if (out.size() >= 300) break; }
     } else build(out);
-    int y = 0; for (auto& r : out) { r.h = r.sub.isNotEmpty() ? 36 : r.depth == 0 && query.isEmpty() && !onlyFav ? 28 : 24; r.y = y; y += r.h; }
+    int y = 0; for (auto& r : out) { r.h = r.sub.isNotEmpty() || r.id == "match" ? 36 : r.depth == 0 && query.isEmpty() && !onlyFav ? 28 : 24; r.y = y; y += r.h; }
     list = std::move(out); sig = signature(); tree->setSize(tree->getWidth(), std::max(port->getHeight(), y + 10)); tree->hover = -1; resized(); tree->repaint();
 }
 juce::String Browser::signature() const {
     const auto& p = s.p(); juce::String x; for (auto& c : p.channels) x << str(c.id + c.name + c.color) << ';'; x << '|'; for (auto& c : p.patterns) x << str(c.id + c.name + c.color) << ';'; x << '|'; for (auto& c : p.autos) x << str(c.id + c.name + c.color) << ';'; x << '|';
-    for (auto& m : p.inserts) { x << str(m.name + m.color); for (auto& f : m.fx) x << str(f.id + f.type); x << ';'; } x << '|'; for (auto& [id, v] : p.samples) x << str(id + v->name) << juce::String::toHexString((juce::pointer_sized_int)v.get()) << ';'; return x;
+    for (auto& m : p.inserts) { x << str(m.name + m.color); for (auto& f : m.fx) x << str(f.id + f.type); x << ';'; } x << '|'; for (auto& [id, v] : p.samples) x << str(id + v->name) << juce::String::toHexString((juce::pointer_sized_int)v.get()) << ';'; for (auto& [id, g] : p.songs) x << str(id) << g.bpm << ',' << g.root << (g.minor ? 'm' : 'd') << ';'; if (matchMode || order == Sort::Fit) x << str(s.ui.source.id) << p.tempo; return x;
 }
 const Browser::Row* Browser::find(const juce::String& id) const { for (auto& r : list) if (r.id == id) return &r; return nullptr; }
 void Browser::changed(uint32_t w) {
-    if (!(w & (Channels | Patterns | Autos | Mixer | Samples | Whole | Playlist))) return;
+    if (!(w & (Channels | Patterns | Autos | Mixer | Samples | Whole | Playlist)) && !((matchMode || order == Sort::Fit) && (w & (State | Params)))) return;
     if (signature() != sig) {
         if (shown.startsWith("s:")) { const auto x = s.p().sample(utf8(shown.substring(2))); if (!x) { preview = nullptr; shown.clear(); stopPlaying(); } else if (x != preview) { preview = x; previewPeaks = makePeaks(*x); wave->repaint(); } }
         rebuild(); repaint();
@@ -305,7 +322,9 @@ void Browser::select(const juce::String& id, bool audition) {
 std::string Browser::sampleOf(const Row& r) { return r.kind == Kind::Sample ? r.ref : r.kind == Kind::File ? importOne(juce::File(str(r.ref))) : std::string(); }
 std::string Browser::importOne(const juce::File& f) {
     const auto k = f.getFullPathName(); if (auto i = imported.find(k); i != imported.end() && s.p().samples.count(i->second)) return i->second;
-    std::string id; if (auto i = loaded.find(fileId(f)); i != loaded.end()) { auto x = std::make_shared<tk::Sample>(*i->second); x->id = tk::ops::freshId("s"); s.edit("Sample importieren", Samples, [&](tk::Project& q) { id = tk::ops::addSample(q, x); }); } else id = s.importAudio(f);
+    tk::SamplePtr read; juce::String why; if (auto i = loaded.find(fileId(f)); i != loaded.end()) read = i->second; else read = readFile(f, &why);
+    if (!read) { s.toast(why); return {}; }
+    auto x = std::make_shared<tk::Sample>(*read); x->id = tk::ops::freshId("s"); std::string id; s.edit("Sample importieren", Samples, [&](tk::Project& q) { id = tk::ops::addSample(q, x); }); if (const auto a = song::cache().find(f)) song::cache().put(s.p().sample(id), *a);
     if (!id.empty()) imported[k] = id; return id;
 }
 void Browser::activate(const juce::String& id) {
@@ -330,12 +349,18 @@ void Browser::use(const Row& r, bool playlist) {
     tk::SamplePtr fresh; std::string sid = r.kind == Kind::Sample ? r.ref : std::string(); const auto path = str(r.ref);
     if (r.kind == Kind::File) {
         if (auto i = imported.find(path); i != imported.end() && s.p().samples.count(i->second)) sid = i->second;
-        else { tk::SamplePtr x; if (auto j = loaded.find(r.id); j != loaded.end()) x = j->second; else x = readFile(juce::File(path), s.formats); if (!x) return s.toast("„"_u + r.label + "“ ist keine lesbare Audiodatei."_u); auto y = std::make_shared<tk::Sample>(*x); y->id = tk::ops::freshId("s"); fresh = y; }
+        else { tk::SamplePtr x; juce::String why; if (auto j = loaded.find(r.id); j != loaded.end()) x = j->second; else x = readFile(juce::File(path), &why); if (!x) return s.toast(why); auto y = std::make_shared<tk::Sample>(*x); y->id = tk::ops::freshId("s"); fresh = y; }
     }
     if (!fresh) return playlist ? addToPlaylist(s, sid) : addSampler(s, sid);
-    const double t = playlistTick(s); std::string cid;
-    s.edit(playlist ? "Audio-Clip einfügen"_u : "Sampler-Channel"_u, Samples | (playlist ? Playlist : Channels), [&](tk::Project& q) { sid = tk::ops::addSample(q, fresh); if (playlist) return addAudioClip(q, sid, t); const int i = addSamplerChannel(q, sid, fresh->name); if (i >= 0) cid = q.channels[(size_t)i].id; });
+    const double t = playlistTick(s); std::string cid; int64_t uid = 0; const juce::File file(path);
+    s.edit(playlist ? "Audio-Clip einfügen"_u : "Sampler-Channel"_u, Samples | (playlist ? Playlist : Channels), [&](tk::Project& q) { sid = tk::ops::addSample(q, fresh); if (playlist) { uid = addAudioClip(q, sid, t); return song::intoProject(q, uid, file); } const int i = addSamplerChannel(q, sid, fresh->name); if (i >= 0) cid = q.channels[(size_t)i].id; });
     imported[path] = sid; if (playlist) { s.ui.source = { tk::PClip::Audio, sid }; s.uiChanged(); s.openView("playlist"); } else { s.ui.channel = cid; s.uiChanged(); } s.toast("„"_u + str(fresh->name) + (playlist ? "“ liegt in der Playlist"_u : "“ als Channel hinzugefügt"_u));
+    if (uid) song::placed(s, uid, file);
+}
+void Browser::takeApart(const Row& r) {
+    if (r.kind == Kind::Sample) return song::takeApartSample(s, s.p().sample(r.ref));
+    const juce::File f(str(r.ref)); tk::SamplePtr x; juce::String why; if (auto j = loaded.find(r.id); j != loaded.end()) x = j->second; else x = readFile(f, &why); if (!x) return s.toast(why);
+    auto y = std::make_shared<tk::Sample>(*x); y->id = tk::ops::freshId("s"); if (const auto a = song::cache().find(f)) song::cache().put(y, *a); song::takeApartSample(s, y);
 }
 void Browser::openDemo(const juce::File& f) {
     const auto go = [this, f] { if (s.openFile(f)) s.setSong(true); };
@@ -353,6 +378,10 @@ juce::PopupMenu Browser::menuFor(const juce::String& id) {
         if (const int c = s.curChannel(); c >= 0 && s.p().channels[(size_t)c].data.find("\"sample\"") != std::string::npos) item("In „"_u + str(s.p().channels[(size_t)c].name) + "“ laden"_u, [r, cid = s.ui.channel](Browser& b) { const auto sid = b.sampleOf(r); if (sid.empty()) return; b.s.edit("Sample wechseln", Channels, [&](tk::Project& q) { for (auto& ch : q.channels) if (ch.id == cid) { auto v = juce::JSON::parse(str(ch.data)); if (auto* o = v.getDynamicObject()) { o->setProperty("sample", str(sid)); ch.data = utf8(juce::JSON::toString(v, true)); } } }); });
         if (r.kind == Kind::File) item("Ins Projekt importieren", [r](Browser& b) { if (!b.sampleOf(r).empty()) b.s.toast("„"_u + r.label + "“ liegt unter „Eigene Samples“"_u); });
         if (openSampleEditorHook) item("Im Sample-Editor öffnen"_u, [r](Browser& b) { if (const auto sid = b.sampleOf(r); !sid.empty()) openSampleEditorHook(b.s, sid, 0); });
+        const auto known = songOf(r); const double secs = r.kind == Kind::Sample ? (s.p().sample(r.ref) ? s.p().sample(r.ref)->seconds() : 0) : known ? known->seconds : kSong;
+        if (secs >= kSong && song::canTakeApart()) item(song::kTakeApartName, [r](Browser& b) { b.takeApart(r); });
+        if (secs >= kSong && openSampleEditorHook) item("Raster prüfen"_u, [r](Browser& b) { if (const auto sid = b.sampleOf(r); !sid.empty()) song::checkGrid(b.s, sid); });
+        if (known && known->done && song::canMatch()) item("Passt zu diesem Song", [r](Browser& b) { b.setMatching(true, r.id); });
         if (r.kind == Kind::Sample && s.p().samples.count(r.ref)) {
             m.sep();
             item("Umbenennen …"_u, [r](Browser& b) { ask("Sample umbenennen", r.label, [p = juce::Component::SafePointer<Browser>(&b), sid = r.ref](juce::String v) { if (p && v.trim().isNotEmpty()) p->renameSample(sid, v.trim()); }); }, true, "F2");
@@ -372,7 +401,8 @@ juce::PopupMenu Browser::menuFor(const juce::String& id) {
     if (r.kind == Kind::Demo) item("Demo laden", [r](Browser& b) { b.activate(r.id); });
     if (r.id == "user") { item("Audiodateien importieren …"_u, [](Browser& b) { b.chooseFiles(false); }); item("Stems importieren …"_u, [](Browser& b) { b.chooseFiles(true); }); }
     if (r.id == "computer") item("Musikordner hinzufügen …"_u, [](Browser& b) { b.chooseFolder(); });
-    if (r.kind == Kind::Folder) { item("Neu einlesen", [](Browser& b) { b.cache.clear(); b.indexFolders(); b.rebuild(); }); if (dirs.contains(str(r.ref))) item("Ordner aus der Liste entfernen", [r](Browser& b) { b.removeFolder(juce::File(str(r.ref))); }); }
+    if (r.kind == Kind::Folder) { item("Ganzen Ordner analysieren", [r](Browser& b) { b.analyseFolder(juce::File(str(r.ref))); });
+        item("Neu einlesen", [](Browser& b) { b.cache.clear(); b.indexFolders(); b.rebuild(); }); if (dirs.contains(str(r.ref))) item("Ordner aus der Liste entfernen", [r](Browser& b) { b.removeFolder(juce::File(str(r.ref))); }); }
     if (usable || r.kind == Kind::Instrument || r.kind == Kind::Effect || r.kind == Kind::Demo) { m.sep(); item(favs.count(r.id) ? "Aus Favoriten entfernen" : "Zu Favoriten", [r](Browser& b) { b.toggleFavourite(r.id); }); }
     return m.m;
 }
@@ -385,7 +415,7 @@ std::vector<std::string> Browser::importFiles(const juce::Array<juce::File>& fil
     std::vector<tk::SamplePtr> read; std::vector<std::string> ids;
     for (auto& f : files) {
         if (tk::isStemFile(utf8(f.getFileName()))) { s.importStems({ f }, playlistTick(s)); continue; }
-        auto x = readFile(f, s.formats); if (!x) { s.toast("„"_u + f.getFileName() + "“ ist keine lesbare Audiodatei."_u); continue; }
+        juce::String why; auto x = readFile(f, &why); if (!x) { s.toast(why); continue; }
         auto y = std::make_shared<tk::Sample>(*x); y->id = tk::ops::freshId("s"); read.push_back(y);
     }
     if (read.empty()) return ids;
@@ -394,7 +424,7 @@ std::vector<std::string> Browser::importFiles(const juce::Array<juce::File>& fil
     s.toast(ids.size() == 1 ? "„"_u + str(read[0]->name) + "“ importiert"_u : juce::String((int)ids.size()) + " Samples importiert"); return ids;
 }
 void Browser::renameSample(const std::string& id, const juce::String& name) { s.edit("Sample umbenennen", Samples, [&](tk::Project& q) { auto i = q.samples.find(id); if (i == q.samples.end()) return; auto x = std::make_shared<tk::Sample>(*i->second); x->name = utf8(name); i->second = x; }); }
-void Browser::removeSample(const std::string& id) { s.edit("Sample löschen"_u, Samples | Playlist, [&](tk::Project& q) { std::erase_if(q.clips, [&](const tk::PClip& c) { return c.type == tk::PClip::Audio && c.sample == id; }); q.samples.erase(id); }); }
+void Browser::removeSample(const std::string& id) { s.edit("Sample löschen"_u, Samples | Playlist, [&](tk::Project& q) { tk::ops::removeSample(q, id); }); }
 void Browser::addFolder(const juce::File& d) { if (!d.isDirectory()) return; dirs.addIfNotAlreadyThere(d.getFullPathName()); opened.insert("computer"); opened.insert("dir:" + d.getFullPathName()); cache.clear(); save(); indexFolders(); rebuild(); }
 void Browser::removeFolder(const juce::File& d) { dirs.removeString(d.getFullPathName()); cache.clear(); save(); indexFolders(); rebuild(); }
 juce::StringArray Browser::folders() const { return dirs; }
@@ -454,10 +484,10 @@ void Browser::showPreview(const juce::String& id, bool doPlay) {
 void Browser::load(const juce::File& f, bool audition) {
     pendingLoad = fileId(f);
     worker->files.post([p = juce::Component::SafePointer<Browser>(this), f, audition] {
-        juce::AudioFormatManager formats; formats.registerBasicFormats(); auto x = readFile(f, formats); auto pk = x ? std::make_shared<Peaks>(makePeaks(*x)) : nullptr;
-        juce::MessageManager::callAsync([p, f, audition, x, pk] {
+        juce::String why; auto x = readFile(f, &why); auto pk = x ? std::make_shared<Peaks>(makePeaks(*x)) : nullptr;
+        juce::MessageManager::callAsync([p, f, audition, x, pk, why] {
             if (!p) return; const auto id = fileId(f); if (x) { if (p->loaded.size() >= 6) p->loaded.clear(); p->loaded[id] = x; } if (p->pendingLoad != id) return; p->pendingLoad.clear();
-            if (!x) { p->shown.clear(); p->resized(); p->repaint(); return p->s.toast("„"_u + f.getFileName() + "“ ist keine lesbare Audiodatei."_u); }
+            if (!x) { p->shown.clear(); p->resized(); p->repaint(); return p->s.toast(why); }
             p->preview = x; p->previewPeaks = *pk; p->resized(); p->repaint(); p->wave->repaint(); if (audition) p->play(0);
         });
     });
@@ -472,24 +502,88 @@ void Browser::frame(double, bool) {
 }
 const SongInfo* Browser::info(const juce::String& id) const { auto i = infos.find(id); return i == infos.end() ? nullptr : &i->second; }
 bool Browser::analysing() const { if (pendingLoad.isNotEmpty() || worker->analysis.busy() || worker->files.busy()) return true; for (auto& [k, v] : infos) if (!v.done) return true; return false; }
+void Browser::setInfo(const juce::String& id, const song::Analysis& a) { infos[id] = { a.seconds, a.song.bpm, a.song.first, { a.song.root, a.song.minor, a.song.keySure }, true, a.reliable, a.song }; }
 void Browser::analyse(const juce::String& id) {
     tk::SamplePtr x; juce::File file;
-    if (id.startsWith("s:")) { x = s.p().sample(utf8(id.substring(2))); if (!x) return; if (auto i = analysed.find(id); i != analysed.end() && (i->second == x || i->second->ch[0] == x->ch[0])) { i->second = x; return; } analysed[id] = x; }
-    else {
-        if (infos.count(id)) return; file = juce::File(id.substring(2));
-        const auto t = juce::StringArray::fromTokens(props->getValue(fileKey(file)), " ", ""); if (t.size() == 6) { infos[id] = { t[0].getDoubleValue(), t[1].getDoubleValue(), t[2].getDoubleValue(), { t[3].getIntValue(), t[4] == "1", t[5].getFloatValue() }, true }; return; }
-    }
+    if (id.startsWith("s:")) {
+        x = s.p().sample(utf8(id.substring(2))); if (!x) return;
+        if (auto i = analysed.find(id); i != analysed.end() && (i->second == x || i->second->ch[0] == x->ch[0])) { i->second = x; return; }
+        analysed[id] = x; if (const auto a = song::cache().find(x)) return setInfo(id, *a);
+    } else { if (infos.count(id)) return; file = juce::File(id.substring(2)); if (const auto a = song::cache().find(file)) return setInfo(id, *a); }
     SongInfo pending; pending.seconds = x ? x->seconds() : 0; infos[id] = pending;
     worker->analysis.post([p = juce::Component::SafePointer<Browser>(this), id, x, file, stop = &worker->stop] {
-        tk::SamplePtr a = x; if (!a) { juce::AudioFormatManager formats; formats.registerBasicFormats(); a = readFile(file, formats); }
-        SongInfo i; i.done = true;
-        if (a && !*stop) { i.seconds = a->seconds(); if (i.seconds >= 1.5) i.bpm = tk::st::detectBpm(*a); if (i.bpm > 0 && !*stop) i.downbeat = tk::st::detectDownbeat(*a, i.bpm); if (i.seconds >= 3 && !*stop) i.key = tk::st::detectKey(*a); if (i.key.confidence < .2f) i.key = {}; }
-        if (*stop) return;
-        juce::MessageManager::callAsync([p, id, i, file] {
-            if (!p) return; p->infos[id] = i; if (file != juce::File()) { p->props->setValue(fileKey(file), juce::String(i.seconds) + " " + juce::String(i.bpm) + " " + juce::String(i.downbeat) + " " + juce::String(i.key.root) + " " + (i.key.minor ? "1" : "0") + " " + juce::String(i.key.confidence)); p->props->saveIfNeeded(); }
+        const tk::SamplePtr y = x ? x : readFile(file);
+        const auto a = y ? song::analyse(*y, [stop](double) { return !*stop; }) : song::Analysis(); if (*stop) return;
+        juce::MessageManager::callAsync([p, id, a, x, file] {
+            if (!p) return; p->setInfo(id, a); if (x) song::cache().put(x, a); else { song::cache().put(file, a); song::cache().flush(); }
             p->rebuild(); p->repaint(); p->wave->repaint();
         });
     });
+}
+
+/* ---------- whole folders in the background ---------- */
+void Browser::analyseFolder(const juce::File& dir) {
+    if (worker->total > worker->done) return s.toast("Es läuft schon eine Ordner-Analyse"_u);
+    std::vector<juce::File> todo; for (const auto& e : juce::RangedDirectoryIterator(dir, true, kAudio, juce::File::findFiles | juce::File::ignoreHiddenFiles)) { if (todo.size() >= 5000) break; if (!song::cache().find(e.getFile())) todo.push_back(e.getFile()); }
+    if (todo.empty()) return s.toast("Alle Dateien in diesem Ordner sind schon analysiert");
+    worker->stopFolder = false; worker->done = 0; worker->total = (int)todo.size(); startTimer(200); resized(); repaint();
+    worker->folder.post([p = juce::Component::SafePointer<Browser>(this), todo, stop = &worker->stopFolder, done = &worker->done] {
+        for (auto& f : todo) {
+            if (*stop) return; const auto y = readFile(f); const auto a = y ? song::analyse(*y, [stop](double) { return !*stop; }) : song::Analysis(); if (*stop) return;
+            juce::MessageManager::callAsync([p, f, a, done] { if (!p) return; song::cache().put(f, a); p->setInfo(fileId(f), a); ++*done; });
+        }
+    });
+}
+void Browser::cancelFolder() { worker->stopFolder = true; worker->done = 0; worker->total = 0; timerCallback(); }
+std::pair<int, int> Browser::folderProgress() const { return { worker->done, worker->total }; }
+void Browser::timerCallback() {
+    const int done = worker->done, total = worker->total; const bool over = done >= total;
+    if (over) { stopTimer(); worker->total = 0; worker->done = 0; song::cache().flush(); if (total) s.toast(juce::String(total) + " Songs analysiert"); resized(); rebuild(); repaint(); return; }
+    if (done != shownDone) { shownDone = done; song::cache().flush(); rebuild(); } repaint(strip);
+}
+
+/* ---------- order and matching ---------- */
+/** rows of one list (files of a folder, own samples), in the chosen order; folders stay first */
+void Browser::arrange(std::vector<Row>& v) const {
+    if (order == Sort::Name) return;
+    juce::String unused; const auto ref = reference(unused);
+    auto value = [&](const Row& r) -> std::pair<int, double> {
+        if (r.kind == Kind::Folder) return { 0, 0 }; const auto i = songOf(r); if (!i || !i->done) return { 2, 0 };
+        if (order == Sort::Tempo) return { i->song.bpm > 0 ? 1 : 2, i->song.bpm };
+        if (order == Sort::Key) { const auto c = i->song.keySure < song::kMaybeKey ? std::string() : tk::st::camelot({ i->song.root, i->song.minor, 1 }); return { c.empty() ? 2 : 1, c.empty() ? 0 : std::atoi(c.c_str()) * 2 + (c.back() == 'B') }; }
+        return { 1, -(double)song::match(ref, i->song).score };
+    };
+    std::vector<std::pair<std::pair<int, double>, Row>> t; for (auto& r : v) t.push_back({ value(r), r });
+    std::stable_sort(t.begin(), t.end(), [](auto& a, auto& b) { return a.first < b.first; }); for (size_t i = 0; i < v.size(); i++) v[i] = t[i].second;
+}
+tk::PSong Browser::reference(juce::String& name) const {
+    auto ofSample = [&](const std::string& id) -> std::optional<tk::PSong> {
+        if (auto g = s.p().songs.find(id); g != s.p().songs.end()) return g->second; if (const auto x = s.p().sample(id)) if (const auto a = song::cache().find(x)) return a->song; return {};
+    };
+    if (matchRow.startsWith("s:")) { if (const auto g = ofSample(utf8(matchRow.substring(2)))) { name = str(s.p().sample(utf8(matchRow.substring(2)))->name); return *g; } }
+    else if (matchRow.startsWith("f:")) { const juce::File f(matchRow.substring(2)); if (const auto a = song::cache().find(f)) { name = f.getFileNameWithoutExtension(); return a->song; } }
+    if (s.ui.source.type == tk::PClip::Audio) if (const auto g = ofSample(s.ui.source.id)) { name = str(s.p().sample(s.ui.source.id)->name); return *g; }
+    tk::PSong g; g.bpm = s.p().tempo; name = "Projekttempo"; return g;
+}
+void Browser::ranked(std::vector<Row>& out) {
+    juce::String name; const auto ref = reference(name); Row head = row("match", "Passt zu: " + name, Kind::Hint); head.note = describe({ 0, ref.bpm, 0, {}, true, false, ref }); head.label << "  (" << juce::String(ref.bpm, 1).replaceCharacter('.', ',') << " BPM"; if (ref.root >= 0) head.label << ", " << song::keyText(ref.root, ref.minor, ref.keySure); head.label << ")"; out.push_back(head);
+    std::vector<std::pair<float, Row>> found; std::set<juce::String> names;
+    auto add = [&](Row r, const SongInfo& i) { if (r.id == matchRow || (r.kind == Kind::Sample && r.ref == s.ui.source.id && matchRow.isEmpty()) || i.song.bpm <= 0) return; const auto m = song::match(ref, i.song); r.note = juce::String(juce::roundToInt(m.score * 100)) + " %"; r.sub = describe(i); if (!m.text.empty()) r.sub << " · "_u << str(m.text); found.push_back({ m.score, r }); };
+    for (auto& [id, x] : userSamples(s.p())) { if (x->seconds() < kSong) continue; auto r = sampleRow(str(id), str(x->name)); analyse(r.id); if (const auto i = songOf(r); i && i->done) { names.insert(r.label); add(r, *i); } }
+    for (auto& [f, a] : song::cache().files()) { if (a.seconds < kSong || names.count(f.getFileNameWithoutExtension())) continue; auto r = fileRow(f); setInfo(r.id, a); add(r, infos[r.id]); }
+    std::stable_sort(found.begin(), found.end(), [](auto& a, auto& b) { return a.first > b.first; });
+    for (auto& [sc, r] : found) { r.fav = favs.count(r.id) > 0; out.push_back(r); if (out.size() > 300) break; }
+    if (found.empty()) out.push_back(row("match/none", "Noch keine analysierten Songs. Ordner analysieren oder Songs importieren.", Kind::Hint));
+}
+void Browser::setSort(Sort v) { order = v; save(); rebuild(); }
+void Browser::setMatching(bool on, const juce::String& rowId) { matchMode = on; matchRow = on ? rowId : juce::String(); rebuild(); repaint(); }
+juce::PopupMenu Browser::viewMenu() {
+    Menu m, by; const juce::Component::SafePointer<Browser> self(this);
+    auto entry = [&](Sort v, const juce::String& text) { by.item(text, [self, v] { if (self) self->setSort(v); }, true, order == v); };
+    entry(Sort::Name, "Name"); entry(Sort::Tempo, "Tempo"); entry(Sort::Key, "Tonart (Camelot)"); if (song::canMatch()) entry(Sort::Fit, "Passung"); m.sub("Sortieren nach", by.m);
+    if (song::canMatch()) m.item("Passt zu …"_u, [self] { if (self) self->setMatching(!self->matchMode); }, true, matchMode);
+    m.sep().item("Neue Songs folgen dem Projekttempo", [self] { song::followTempo = !song::followTempo; if (self) self->save(); }, true, song::followTempo);
+    return m.m;
 }
 
 /* ---------- keyboard ---------- */

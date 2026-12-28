@@ -11,8 +11,9 @@ public:
     void open(const juce::String& view); void openPlugin(const PluginRef&); void toast(const juce::String&); void frame(); void load(const juce::StringArray& files); View* view(const juce::String& id);
     bool isInterestedInFileDrag(const juce::StringArray&) override { return true; } void filesDropped(const juce::StringArray& f, int, int) override { load(f); }
     std::function<void()> audioSettings, quit; std::function<double()> audioLoad;
+    void saveTo(const juce::File&); std::atomic<bool> saving { false };
 private:
-    struct Pane; struct Bar; struct Float; struct Divider; void fileMenu(juce::Component*); void save(bool as); void openDialog(bool stems); void guard(std::function<void()>); void exportWav();
-    std::string typeOf(const PluginRef&) const; Session& s; std::unique_ptr<Bar> bar; std::unique_ptr<Pane> top, bottom; std::unique_ptr<View> browser; std::unique_ptr<Divider> dv, dh; std::vector<std::unique_ptr<Float>> floats; float split = .56f; int dock = 236; bool showBrowser = true; Pane* full = nullptr; juce::Label note; juce::uint32 noteUntil = 0; std::unique_ptr<juce::FileChooser> chooser; std::map<int, std::pair<std::string, float>> piano; juce::TooltipWindow tips { this, 600 }; std::unique_ptr<juce::VBlankAttachment> vblank; std::thread job; std::atomic<bool> cancel { false }, busy { false };
+    std::thread saver; struct Pane; struct Bar; struct Float; struct Divider; void fileMenu(juce::Component*); void save(bool as); void openDialog(bool stems); void guard(std::function<void()>); void exportWav();
+    std::string typeOf(const PluginRef&) const; void fitFloat(Float&); Session& s; std::unique_ptr<Bar> bar; std::unique_ptr<Pane> top, bottom; std::unique_ptr<View> browser; std::unique_ptr<Divider> dv, dh; std::vector<std::unique_ptr<Float>> floats; float split = .56f; int dock = 236; bool showBrowser = true; Pane* full = nullptr; juce::Label note; juce::uint32 noteUntil = 0; std::unique_ptr<juce::FileChooser> chooser; std::map<int, std::pair<std::string, float>> piano; juce::TooltipWindow tips { this, 600 }; std::unique_ptr<juce::VBlankAttachment> vblank; std::thread job; std::atomic<bool> cancel { false }, busy { false };
 };
 }

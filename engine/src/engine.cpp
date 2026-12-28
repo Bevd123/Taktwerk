@@ -42,8 +42,8 @@ struct Tap {
 };
 
 struct Command {
-    enum Type { NoteOn, NoteOff, Param, Play, Stop, Seek, Mode, Loop } type = Stop;
-    int a = 0, b = 0, c = 0; double d = 0; float value = 0; ParamAddr::Kind kind = ParamAddr::None; Note note;
+    enum Type { NoteOn, NoteOff, Param, Play, Stop, Seek, Mode, Loop, Preview } type = Stop;
+    int a = 0, b = 0, c = 0; double d = 0, d2 = 0; float value = 0; ParamAddr::Kind kind = ParamAddr::None; Note note;
 };
 
 /** everything that belongs to one project version */
@@ -101,7 +101,8 @@ struct Engine::Impl {
     State* cur = nullptr; State* old = nullptr; int fadeAt = 0, fadeLen = 1;
     std::vector<Event> events, live, none;
     Sequencer::Mode mode = Sequencer::Pattern; int pattern = 0; bool userLoop = false, running = false;
-    double cursor = 0, playFrom = 0;
+    double cursor = 0, playFrom = 0, previewA = 0, previewB = 0;
+    bool previewing() const { return mode == Sequencer::Song && previewB - previewA >= 6; }
 
     Impl(double rate, int workers) : sr(rate) {
         const int w = autoWorkers(workers); if (w > 0) pool = std::make_unique<ThreadPool>(w);
@@ -157,8 +158,11 @@ struct Engine::Impl {
     }
 
     /* ---- audio side ---- */
-    bool looping() const { return mode == Sequencer::Pattern || userLoop || (cur && cur->project->loopOn); }
-    void configure(State& s) { s.seq->setMode(mode, pattern); s.seq->setLoop(mode == Sequencer::Pattern || userLoop || s.project->loopOn); }
+    bool looping() const { return mode == Sequencer::Pattern || previewing() || userLoop || (cur && cur->project->loopOn); }
+    void configure(State& s) {
+        s.seq->setMode(mode, pattern); s.seq->setLoop(mode == Sequencer::Pattern || previewing() || userLoop || s.project->loopOn);
+        s.seq->setRange(previewing() ? previewA : 0, previewing() ? previewB : 0);
+    }
     void accept() {
         if (old || retired.full() || (cur && cur->mixer->busy())) return;          // one fade at a time
         State* next = pending.exchange(nullptr, std::memory_order_acq_rel); if (!next) return;
@@ -185,6 +189,7 @@ struct Engine::Impl {
     }
     void halt() { cur->seq->stop(); running = false; restore(); cursor = playFrom; }
     void handle(const Command& c) {
+        if (c.type == Command::Preview) { previewA = c.d; previewB = c.d2; if (cur) configure(*cur); return; }
         if (!cur) { if (c.type == Command::Mode) { mode = (Sequencer::Mode)c.a; pattern = c.b; } else if (c.type == Command::Loop) userLoop = c.a != 0; return; }
         switch (c.type) {
             case Command::NoteOn: case Command::NoteOff: {
@@ -201,6 +206,7 @@ struct Engine::Impl {
                 const bool was = running; if (was) { cur->mixer->silence(); halt(); } cursor = 0; configure(*cur); if (was) start(0); break;
             }
             case Command::Loop: userLoop = c.a != 0; configure(*cur); break;
+            case Command::Preview: break;
         }
     }
 
@@ -251,6 +257,7 @@ void Engine::setProject(ProjectPtr p) {
     i->pending.store(s.release(), std::memory_order_release);
 }
 ProjectPtr Engine::project() const { return i->project; }
+void Engine::setPreviewRange(double a, double b) { Command c; c.type = Command::Preview; c.d = std::isfinite(a) ? std::max(0.0, a) : 0; c.d2 = std::isfinite(b) ? b : 0; i->send(c); }
 void Engine::setMode(Sequencer::Mode m, int pattern) { Command c; c.type = Command::Mode; c.a = m; c.b = pattern; i->send(c); }
 void Engine::setLoop(bool on) { Command c; c.type = Command::Loop; c.a = on; i->send(c); }
 void Engine::play() { Command c; c.type = Command::Play; if (i->project) i->playing = true; i->send(c); }

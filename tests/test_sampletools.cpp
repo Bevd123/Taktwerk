@@ -70,3 +70,12 @@ TEST_CASE("sampletools: key of synthetic chords") {
     CHECK(st::keyName(st::detectKey(chords({ { 54, 57, 61 }, { 59, 62, 66 }, { 61, 64, 68 }, { 54, 57, 61 } }))) == "F#-Moll");
     Sample none; none.ch[0].assign(44100, 0.f); CHECK(st::detectKey(none).root == -1); CHECK(st::detectBpm(none) == 0);
 }
+TEST_CASE("sampletools: an edited sample drops the imported file, so the edit is what gets saved") {
+    Sample s = tone(100, .5); s.file = std::make_shared<const std::vector<uint8_t>>(std::vector<uint8_t> { 1, 2, 3 }); s.fileType = "mp3";
+    std::vector<SamplePtr> out { st::gain(s, 2), st::normalize(s), st::fadeIn(s), st::fadeOut(s), st::trim(s, .1, .4), st::cutOut(s, .1, .2), st::insertAt(s, s, .2),
+        st::silence(s, .1, .2), st::dcRemove(s), st::toMono(s), st::toStereo(s), st::swapStereo(s), st::resample(s, 22050), st::resample(s, s.sampleRate), st::crossfadeLoop(s), st::crossfadeLoop(s, .1, .4),
+        st::crossfadeLoop(s, 0, .000001), st::gate(s), st::denoise(s) };
+    for (const auto& p : st::sliceAt(s, { .2 })) out.push_back(p);
+    Sample quiet = s; std::fill(quiet.ch[0].begin(), quiet.ch[0].end(), 0.f); out.push_back(st::normalize(quiet));
+    for (size_t i = 0; i < out.size(); i++) { INFO("result " << i); CHECK(!out[i]->file); CHECK(out[i]->fileType.empty()); }
+}

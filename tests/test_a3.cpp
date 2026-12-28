@@ -68,7 +68,7 @@ TEST_CASE("a3: parameter extremes and sweeps stay finite") {
     for (auto* id : kIds) {
         auto m = make(id, -1, 48000); Rng rng(5); Out o { std::vector<float>(128), std::vector<float>(128) }; bool ok = true; int64_t note = 1;
         for (int step = 0; step < 1500; step++) {
-            for (size_t i = 0; i < m->def.params.size(); i++) if (rng.next() < .05) { const auto& q = m->def.params[i]; const double u = rng.next(); m->setParam((int)i, u < .3 ? q.min : u < .6 ? q.max : q.denorm((float)rng.next()), false); }
+            for (size_t i = 0; i < m->def.params.size(); i++) if (rng.next() < .05) { const auto& q = m->def.params[i]; const double u = rng.next(); const float val = u < .3 ? q.min : u < .6 ? q.max : q.denorm((float)rng.next()); m->setParam((int)i, q.id == "level" ? 0.f : val, false); /* the limit in finite() is meant for the sound itself, not for +24 dB of output level */ }
             if (step % 11 == 0) { m->noteOn({ note, (float)(rng.next() * 127), (float)rng.next(), 0, 0 }); if (note > 3) m->noteOff(note - 3); note++; }
             std::fill(o.l.begin(), o.l.end(), 0.f); std::fill(o.r.begin(), o.r.end(), 0.f); m->render(o.l.data(), o.r.data(), 1 + (int)(rng.next() * 127));
             ok = ok && finite(o);

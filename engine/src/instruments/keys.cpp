@@ -1,7 +1,7 @@
 // Keys: modelled piano, electric pianos, clavinet and harpsichord. Port of js/audio/instruments/keys.js.
 // The web version renders a buffer per key zone and plays it resampled. Here each voice computes exactly that buffer on the fly
 // (into a small ring that it reads resampled), so nothing has to be cached or allocated on the audio thread.
-#include "tk/synth.h"
+#include "ramp.h"
 #include <array>
 #include <memory>
 namespace tk {
@@ -84,16 +84,18 @@ struct Tone {
 };
 
 class Keys final : public SynthBase {
-    struct Voice { Tone t; Env env; Svf lp; double rp = 0, rp2 = 0; float f0 = 440, r = 1, vf = 1, honky = 0, rMul = 1, cut = 0; int64_t natural = 0; bool released = false; };
+    struct Voice { Tone t; Env env; Svf lp; double rp = 0, rp2 = 0; float f0 = 440, r = 1, vf = 1, honky = 0, rMul = 1, cut = 0; int64_t bufLeft = 0, envLeft = 0; bool released = false, moved = false; float tune = 0, tune0 = 0, tuneMul = 1, decay = 0, velT = 0, second = 0; };
     std::vector<Voice> o; std::vector<float> ring; int ringN = 0;   // per voice ringN frames left, then right
     const int iModel = p("model"), iTone = p("tone"), iVelT = p("velT"), iHard = p("hard"), iDecay = p("decay"), iWidth = p("width"), iR = p("r"), iTune = p("tune"), iHonky = p("honky"), iApan = p("apan");
     std::array<float, kModels * kZones> gain {}; double gainSr = 0;
     Smooth tone, apan; float pm[4] = { 1, 0, 0, 1 }, pd[4] = {}; int pk = 0;   // auto-pan matrix at the chunk start, step per frame, frames done
     Smooth width; float w0 = 1, wd = 0;   // stereo width at the chunk start and step per frame
+    float fk = 1; static constexpr int64_t kEndless = INT64_MAX / 2;
     float widthTarget() const { const float w = par(iWidth); return w < .99f ? w : 1.f; }
 public:
     explicit Keys(const ModuleDef& d) : SynthBase(d, .3f, 28), o(voices.size()) {}
     void prepared() override {
+        fk = followCoef(sr);
         tone.time(.012, sr / kChunk); apan.time(.015, sr / kChunk); for (auto& x : o) x = {}; pm[0] = pm[3] = 1; pm[1] = pm[2] = 0; std::fill(pd, pd + 4, 0.f); pk = 0;
         width.time(.012, sr / kChunk); width.snap(widthTarget()); w0 = width.y; wd = 0;
         // the detuned second reader of "honky" falls behind by up to 1.3 % of the longest buffer (6.5 s)
@@ -120,19 +122,42 @@ public:
         if (legato) { q.env.resume(1); q.released = false; return; }
         const float key = x.key + par(iTune), dc = par(iDecay), hard = 1 - par(iHard); const int m = clampv((int)par(iModel), 0, kModels - 1), z = zoneKey(key);
         q = {}; q.t.start(sr, m, z); q.t.g = gain[(size_t)(m * kZones + (z - 21) / 3)];
-        q.f0 = std::exp2(x.lfTo); q.r = std::exp2((key - z) / 12); q.vf = std::exp2((x.vel - .8f) * 6 * par(iVelT)); q.honky = par(iHonky); q.rMul = key > 88 ? 2.f : 1.f; q.rp2 = .0004 * sr;
+        q.f0 = std::exp2(x.lfTo); q.r = std::exp2((key - z) / 12); q.vf = std::exp2((x.vel - .8f) * 6 * par(iVelT)); q.honky = par(iHonky); q.tune = q.tune0 = par(iTune); q.decay = dc; q.velT = par(iVelT); q.second = q.honky > 0 ? 1.f : 0.f; q.rMul = key > 88 ? 2.f : 1.f; q.rp2 = .0004 * sr;
         const float a = .001f + hard * hard * .05f, d = dc > .98f ? .01f : std::max(.12f, 6 * std::exp2(-(key - 60) / 30) * dc * dc), s = dc > .98f ? 1.f : 0.f;
         q.env.start(std::max(a, .0015f), d, s, par(iR) * q.rMul, sr);
-        double nat = q.t.n / sr / q.r; if (s == 0) nat = std::min(nat, (double)(a + d * 2.2f));
-        q.natural = (int64_t)(std::max(nat, .01) * sr); q.cut = -1; q.lp.reset();
+        q.bufLeft = (int64_t)(std::max(q.t.n / sr / q.r, .01) * sr); q.envLeft = s == 0 ? (int64_t)(std::max((double)(a + d * 2.2f), .01) * sr) : kEndless;   // the note ends with whichever runs out first
+        q.cut = -1; q.lp.reset();
     }
-    void releaseVoice(int i) override { auto& q = o[(size_t)i]; q.env.release(); q.released = true; q.natural = std::max<int64_t>(q.natural, (int64_t)(.012 * sr)); }
+    void releaseVoice(int i) override { auto& q = o[(size_t)i]; q.env.release(); q.released = true; const auto least = (int64_t)(.012 * sr); q.bufLeft = std::max(q.bufLeft, least); q.envLeft = std::max(q.envLeft, least); }
+    /** tune, decay, touch and the detuned second string also act on sounding notes */
+    void follows(Voice& q, float vel) {
+        const float before = q.tuneMul;
+        if (follow(q.tune, par(iTune), fk)) {
+            q.tuneMul = std::exp2((q.tune - q.tune0) / 12);
+            q.bufLeft = q.released ? q.bufLeft : (int64_t)((q.t.n - q.rp) / (q.r * q.tuneMul));
+            if (q.released) q.bufLeft = (int64_t)((double)q.bufLeft * before / q.tuneMul);
+        }
+        const float was = q.decay;
+        if (follow(q.decay, par(iDecay), fk)) {
+            const float key = (float)(69 + 12 * std::log2(q.f0 / 440)) + q.tune0, dc = q.decay;
+            const float d = dc > .98f ? .01f : std::max(.12f, 6 * std::exp2(-(key - 60) / 30) * dc * dc);
+            q.env.rates(d, par(iR) * q.rMul, sr); q.moved = true;
+            if (dc > .98f) q.envLeft = kEndless;
+            else if (was > .98f || q.envLeft >= kEndless) q.envLeft = (int64_t)(d * 2.2f * sr);
+            else if (!q.released) q.envLeft = (int64_t)((double)q.envLeft * ((double)dc * dc) / std::max(1e-6, (double)was * was));
+        }
+        if (q.moved && !q.released) q.env.sustain(q.decay > .98f ? 1.f : 0.f, kChunk);
+        if (follow(q.velT, par(iVelT), fk)) { q.vf = std::exp2((vel - .8f) * 6 * q.velT); q.cut = -1; }
+        const float h = par(iHonky);
+        if (q.second == 0 && h > 0) q.rp2 = q.rp;
+        follow(q.second, h > 0 ? 1.f : 0.f, fk); follow(q.honky, h, fk);
+    }
     bool renderVoice(int i, const VoiceBlock& b, float* l, float* r) override {
         auto& q = o[(size_t)i]; const int n = b.n;
         float* bl = &ring[(size_t)i * 2 * (size_t)ringN]; float* br = bl + ringN; const int mask = ringN - 1;
-                const double rate = std::min(64.f, q.r * b.freq / q.f0);   // glide and pitch bend both change the playback rate
-        const double r1 = q.honky > 0 ? rate * cents(-q.honky * 9) : rate, r2 = rate * cents(q.honky * 14);
-        const double far = std::max(q.rp + r1 * n, q.honky > 0 ? q.rp2 + r2 * n : 0) + 2;
+                const double rate = std::min(64.f, q.r * q.tuneMul * b.freq / q.f0);   // glide and pitch bend both change the playback rate
+        const bool two = q.second > 0; const double r1 = two ? rate * cents(-q.honky * 9) : rate, r2 = rate * cents(q.honky * 14);
+        const double far = std::max(q.rp + r1 * n, two ? q.rp2 + r2 * n : 0) + 2;
         while (q.t.pos < q.t.n && q.t.pos < far) {
             float gl[kGen], gr[kGen]; const int at = q.t.pos, m = std::min(kGen, q.t.n - at); q.t.next(gl, gr, m);
             for (int k = 0; k < m; k++) { bl[(at + k) & mask] = gl[k]; br[(at + k) & mask] = gr[k]; }
@@ -144,11 +169,13 @@ public:
                 l[k] = add ? l[k] + g * a : g * a; r[k] = add ? r[k] + g * c : g * c; rp += step;
             }
         };
-        read(q.rp, r1, q.honky > 0 ? .75f : 1.f, false); if (q.honky > 0) read(q.rp2, r2, .65f, true);
+        if (!two) read(q.rp, r1, 1.f, false);
+        else if (q.second == 1) { read(q.rp, r1, .75f, false); read(q.rp2, r2, .65f, true); }   // the settled mix, with the same rounding as ever
+        else { read(q.rp, r1, 1 - .25f * q.second, false); read(q.rp2, r2, .65f * q.second, true); }
         if (w0 < 1 || wd != 0) for (int k = 0; k < n; k++) { const float w = w0 + wd * (float)(pk + k + 1), m = (l[k] + r[k]) * .5f * (1 - w); l[k] = l[k] * w + m; r[k] = r[k] * w + m; }
         if (tone.y != q.cut) { q.cut = tone.y; q.lp.set(Svf::LP, std::min(20000.f, (500 * std::exp2(q.cut * 5.2f) + q.f0 * (.5f + q.cut)) * q.vf), -2.5f, 0, sr); }
         q.lp.process(l, r, n);
-        const int stop = (int)std::clamp<int64_t>(q.natural, 0, n); q.natural -= n; bool alive = stop == n;
+        const int stop = (int)std::clamp<int64_t>(std::min(q.bufLeft, q.envLeft), 0, n); q.bufLeft -= n; q.envLeft -= n; bool alive = stop == n;
         for (int k = 0; k < n; k++) {
             const float e = q.env.next(); if (q.released && e < 5.5e-4f) alive = false;   // e^-7.5: where the web version stops the source
             const float g = k < stop && !(q.released && e < 5.5e-4f) ? e : 0.f; l[k] *= g; r[k] *= g;
@@ -157,6 +184,7 @@ public:
         return alive;
     }
     void control() override {   // auto-pan: ramp over the coming chunk
+        for (size_t i = 0; i < voices.size(); i++) if (voices[i].used) follows(o[i], voices[i].vel);
         tone.skip(1); apan.skip(1);
         w0 += wd * pk; width.skip(1); if (std::abs(width.t - width.y) < 1e-5f) width.y = width.t;
         if (pk == 0) w0 = width.y; wd = (width.y - w0) / kChunk;

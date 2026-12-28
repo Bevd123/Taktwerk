@@ -81,6 +81,8 @@ void PlaylistView::repaintCanvas() { canvas->repaint(); }
 void PlaylistView::paint(juce::Graphics& g) { g.fillAll(col::panel); g.setColour(col::line); g.fillRect(0, kBar - 1, getWidth(), 1); }
 void PlaylistView::changed(uint32_t what) {
     if (what & (Notes | Patterns | Channels | Whole)) gen++;
+    if (what & (Playlist | Autos | Params | Whole)) tempoMap = std::make_unique<tk::TempoMap>(s.p());
+    if (range && !ct::find(s.p(), range->clip)) { range.reset(); over->repaint(); }
     const bool tempo = lastTempo != s.p().tempo; lastTempo = s.p().tempo;
     if (what & (Playlist | Patterns | Autos | Samples | Channels | Notes | Mixer | Whole)) {
         for (auto i = selection.begin(); i != selection.end();) i = ct::find(s.p(), *i) ? std::next(i) : selection.erase(i);

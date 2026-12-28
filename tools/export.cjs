@@ -13,8 +13,7 @@ const put = (f, d) => { fs.mkdirSync(path.dirname(path.join(R, f)), { recursive:
     const b64 = f => { const u = new Uint8Array(f.buffer, f.byteOffset, f.byteLength); let s = ''; for (let i = 0; i < u.length; i += 32768) s += String.fromCharCode(...u.subarray(i, i + 32768)); return btoa(s); }, save = (f, buf) => putWav(f, Array.from({ length: buf.numberOfChannels }, (_, i) => b64(buf.getChannelData(i).slice())), buf.sampleRate);
     const SR = 44100, dflt = d => Object.fromEntries(d.params.map(q => [q.id, q.def]));
     if (what === 'assets') {
-      const strip = d => ({ id: d.id, name: d.name, cat: d.cat, desc: d.desc, data: d.data || {}, groups: d.groups || [], params: d.params.map(({ id, name, min, max, def, step, curve, unit, options }) => ({ id, name, min: min ?? 0, max: max ?? (options ? options.length - 1 : 1), def, step, curve, unit, options })), presets: (d.presets || []).map(q => ({ name: q.name, cat: q.cat || '', params: q.params || {}, data: q.data })) });
-      await putText('assets/defs.json', JSON.stringify({ instruments: [...reg.INSTRUMENTS.values()].map(strip), effects: [...reg.EFFECTS.values()].map(strip) }));
+      // assets/defs.json belongs to the native program since step 3 (it has parameters the web version lacks): not exported any more
       for (const s of BUILTIN) { const x = Samples.get(s.id); await save('assets/samples/' + s.id.slice(3) + '.wav', x); } await putText('assets/samples/index.json', JSON.stringify(BUILTIN.map(s => ({ id: s.id, file: s.id.slice(3) + '.wav', name: s.name, cat: s.cat, bpm: s.loop?.bpm || 0, bars: s.loop?.bars || 0 }))));
       for (const d of DEMOS) { st.loadProject(d.build()); await putText('assets/demos/' + d.id + '.json', JSON.stringify(st.S.project)); }
     }

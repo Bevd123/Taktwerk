@@ -56,9 +56,10 @@ public:
     static constexpr int kOuts = 4;
     /** resets phase and filters; frequency, shape and offsets stay */
     void prepare(double sampleRate, double smoothHz = 90) { sr = sampleRate; setSmoothing((float)smoothHz); k = 1 - std::exp(-1 / (.005 * sr)); lfoValue(0, 0); reset(); }
-    void reset() { ph = 0; f = target; for (auto& q : lp) q.reset(); }
+    void reset() { ph = 0; f = target; fadeAt = 1; was = shape; fresh = true; for (auto& q : lp) q.reset(); }
     void setSmoothing(float hz) { if (hz == smooth && sr == coefSr) return; smooth = hz; coefSr = sr; for (auto& q : lp) q.set(Svf::LP, hz, -6, 0, sr); }
-    void setShape(int s) { shape = clampv(s, 0, 5); }                        // click-free through the smoothing filter
+    /** while running, a change is blended over 30 ms (a further change waits for that) */
+    void setShape(int s) { wanted = clampv(s, 0, 5); if (fresh) shape = was = wanted; }
     void setOffset(int out, float cycles) { off[out] = cycles; }
     void setFreq(double hz, bool immediate = false) { target = hz; if (immediate) f = hz; }
     /** lock to the transport: phase of the note value at this song position */
@@ -68,15 +69,21 @@ public:
     double freq() const { return f; }
     /** writes n values into out[0..nOuts-1] */
     void process(float* const* out, int nOuts, int n) {
-        const double dt = 1 / sr;
+        const double dt = 1 / sr; fresh = false;
         for (int i = 0; i < n; i++) {
-            for (int c = 0; c < nOuts; c++) out[c][i] = lp[c >> 1].tick(lfoValue(shape, ph + off[c]), c & 1);
+            if (wanted != shape && fadeAt >= 1) { was = shape; shape = wanted; fadeAt = 0; }
+            for (int c = 0; c < nOuts; c++) {
+                float x = lfoValue(shape, ph + off[c]);
+                if (fadeAt < 1) { const float o = lfoValue(was, ph + off[c]); x = o + (float)fadeAt * (x - o); }
+                out[c][i] = lp[c >> 1].tick(x, c & 1);
+            }
+            if (fadeAt < 1) fadeAt = std::min(1.0, fadeAt + dt / .03);
             if (f != target) { f += k * (target - f); if (std::abs(target - f) < 1e-6) f = target; }
             ph += f * dt; if (ph >= 16) ph -= 16;
         }
     }
 private:
-    Svf lp[2]; double sr = 44100, coefSr = 0, ph = 0, f = 1, target = 1, k = 1; float off[kOuts] = {}, smooth = 0; int shape = 0;
+    Svf lp[2]; double sr = 44100, coefSr = 0, ph = 0, f = 1, target = 1, k = 1; float off[kOuts] = {}, smooth = 0; int shape = 0, was = 0, wanted = 0; double fadeAt = 1; bool fresh = true;
 };
 
 /** next value of a Smooth; lands exactly on the target so that fades to zero never produce denormals */

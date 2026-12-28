@@ -184,7 +184,7 @@ void RackView::importFiles(const juce::StringArray& files, const std::string& on
     std::vector<std::shared_ptr<tk::Sample>> loaded; juce::String failed;
     for (auto& f : files) {
         if (!isAudio(f)) continue;
-        try { auto a = s.decode(juce::File(f)); auto smp = std::make_shared<tk::Sample>(); smp->id = tk::ops::freshId("s"); smp->name = utf8(juce::File(f).getFileNameWithoutExtension()); smp->sampleRate = a.sampleRate; const bool mono = a.l == a.r; smp->ch[0] = std::move(a.l); if (!mono) smp->ch[1] = std::move(a.r); loaded.push_back(std::move(smp)); }
+        try { loaded.push_back(loadSample(juce::File(f))); }
         catch (const std::exception&) { failed = juce::File(f).getFileName(); }
     }
     if (failed.isNotEmpty()) s.toast("„"_u + failed + "“ lässt sich nicht lesen"_u); else if (loaded.empty()) s.toast("Das ist keine Audiodatei");

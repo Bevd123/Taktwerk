@@ -1,4 +1,5 @@
 // Resonant filter with drive, tempo-synced LFO and envelope follower. Port of 'filter' in effects/eq.js.
+#include "tk/crossfade.h"
 #include "tk/fxlfo.h"
 #include "tk/api.h"
 #include <array>
@@ -21,12 +22,12 @@ class Filter final : public Effect {
 public:
     explicit Filter(const ModuleDef& d) : Effect(d), iType(p("type")), iSlope(p("slope")), iCut(p("cut")), iRes(p("res")), iDrive(p("drive")), iAmt(p("amt")), iShape(p("shape")), iSync(p("sync")), iRate(p("rate")), iDiv(p("div")), iEnv(p("env")), iAtk(p("atk")), iRel(p("rel")), iOut(p("out")) { curve(); }
     void prepare(double s) override {
-        sr = s; phase = 0; fresh = true; swapT = -1; hold = (int)(.014 * s); back = (int)(.024 * s); dirty = true; modCents = 0;
+        sr = s; phase = 0; fresh = true; fade.prepare(s); dirty = true; modCents = 0;
         for (auto* q : { &cut, &res, &amt, &env }) q->time(.012, s / kCtl);
         for (auto* q : { &gin, &out, &two }) q->time(.012, s);
-        fade.time(.0025, s); fade.snap(1); f1.reset(); f2.reset(); es.reset(); es.set(Svf::LP, 60, -6, 0, s);
+        f1.reset(); f2.reset(); es.reset(); es.set(Svf::LP, 60, -6, 0, s);
         for (int c = 0; c < 2; c++) { up[c].reset(); down[c].reset(); }
-        std::fill(hist, hist + kHist, 0.f); pos = 0; type = (int)v[(size_t)iType];
+        std::fill(hist, hist + kHist, 0.f); pos = 0; type = was = (int)v[(size_t)iType];
         for (size_t i = 0; i < v.size(); i++) setParam((int)i, v[i], true);
         lfo.prepare(s, 90);
     }
@@ -40,10 +41,7 @@ public:
         else if (i == iShape) lfo.setShape((int)std::lround(x));
         else if (i == iSync || i == iRate || i == iDiv) lfo.setFreq(v[(size_t)iSync] > .5f ? syncHz(bpm, v[(size_t)iDiv]) : v[(size_t)iRate], now);
         else if (i == iAtk || i == iRel) { const double q = kHist / sr; up_ = (float)(1 - std::exp(-q / std::max(1e-4, (double)v[(size_t)iAtk]))); down_ = (float)(1 - std::exp(-q / std::max(1e-4, (double)v[(size_t)iRel]))); }
-        else if (i == iType) {
-            if (now) type = clampv((int)std::lround(x), 0, 3);
-            else if (swapT < 0 || swapT >= hold) { swapT = 0; fade.time(.0025, sr); fade.set(0); }
-        }
+        else if (i == iType && now) { type = was = clampv((int)std::lround(x), 0, 3); fade.stop(); }
     }
     void process(float* l, float* r, int n, const float*, const float*) override {
         sanitise(l, n); sanitise(r, n); fresh = false;
@@ -67,20 +65,21 @@ public:
     int latency() const override { return Oversampler::kLatency; }
 private:
     void control() {
-        if (swapT >= 0) {
-            if (swapT >= hold) { const int t = clampv((int)std::lround(v[(size_t)iType]), 0, 3); if (t != type) { type = t; dirty = true; } }
-            if (swapT >= back) { fade.time(.004, sr); fade.set(1); swapT = -1; } else swapT += kCtl;
-        }
+        const int t = clampv((int)std::lround(v[(size_t)iType]), 0, 3);
+        if (t != type && !fade.running()) { was = type; o1 = f1; o2 = f2; type = t; dirty = true; fade.start(); }
         bool moved = dirty; for (auto* s : { &cut, &res, &amt, &env }) moved |= glide(*s);
-        flush(f1); flush(f2); flush(es);
+        flush(f1); flush(f2); flush(o1); flush(o2); flush(es);
         if (!moved && modCents == lastMod) return;
         dirty = false; lastMod = modCents;
         const float f = cut.y * std::exp2(modCents / 1200.f), q = res.y;
+        tune(type, f1, f2, f, q); if (fade.running()) tune(was, o1, o2, f, q);
+    }
+    void tune(int t, Svf& a, Svf& b, float f, float q) const {
         float q1, q2;
-        if (type < 2) { q1 = -3 + q * q * 27; q2 = -3 + q * 8; }
-        else if (type == 2) { q1 = .5f + q * q * 16; q2 = q1 * .6f; }
+        if (t < 2) { q1 = -3 + q * q * 27; q2 = -3 + q * 8; }
+        else if (t == 2) { q1 = .5f + q * q * 16; q2 = q1 * .6f; }
         else q1 = q2 = .4f + q * 6;
-        f1.set(kType[type], f, q1, 0, sr); f2.set(kType[type], f, q2, 0, sr);
+        a.set(kType[t], f, q1, 0, sr); b.set(kType[t], f, q2, 0, sr);
     }
     void chunk(float* l, float* r, int n) {
         float wave[kCtl]; float* o[1] = { wave }; lfo.process(o, 1, n);
@@ -98,17 +97,21 @@ private:
             float x[kCtl], u[2 * kCtl]; for (int k = 0; k < n; k++) x[k] = in[c][k] * g[k];
             up[c].up(x, u, n); for (int k = 0; k < 2 * n; k++) u[k] = shaped(cv, u[k]); down[c].down(u, w[c], n);
         }
+        float ol[kCtl], orr[kCtl]; const bool blend = fade.running(); if (blend) { std::copy(wl, wl + n, ol); std::copy(wr, wr + n, orr); }
         f1.process(wl, wr, n);
         float sl[kCtl], sr2[kCtl]; std::copy(wl, wl + n, sl); std::copy(wr, wr + n, sr2); f2.process(sl, sr2, n);
-        for (int k = 0; k < n; k++) {
-            const float t = ramp(two), a = ramp(fade) * ramp(out);
-            l[k] = (wl[k] + t * (sl[k] - wl[k])) * a; r[k] = (wr[k] + t * (sr2[k] - wr[k])) * a;
+        float t[kCtl]; for (int k = 0; k < n; k++) { t[k] = ramp(two); wl[k] += t[k] * (sl[k] - wl[k]); wr[k] += t[k] * (sr2[k] - wr[k]); }
+        if (blend) {
+            o1.process(ol, orr, n); std::copy(ol, ol + n, sl); std::copy(orr, orr + n, sr2); o2.process(sl, sr2, n);
+            for (int k = 0; k < n; k++) { ol[k] += t[k] * (sl[k] - ol[k]); orr[k] += t[k] * (sr2[k] - orr[k]); }
+            fade.mix(ol, orr, wl, wr, wl, wr, n);
         }
+        for (int k = 0; k < n; k++) { const float a = ramp(out); l[k] = wl[k] * a; r[k] = wr[k] * a; }
     }
     const int iType, iSlope, iCut, iRes, iDrive, iAmt, iShape, iSync, iRate, iDiv, iEnv, iAtk, iRel, iOut;
-    Smooth cut, res, amt, env, gin, out, two, fade; Svf f1, f2, es; FxLfo lfo; Oversampler up[2], down[2];
+    Smooth cut, res, amt, env, gin, out, two; CrossFade fade; Svf f1, f2, o1, o2, es; FxLfo lfo; Oversampler up[2], down[2];
     float hist[kHist] = {}, up_ = 0, down_ = 0, modCents = 0, lastMod = 0; double sr = 44100, bpm = 120;
-    int type = 0, phase = 0, pos = 0, swapT = -1, hold = 0, back = 0; bool dirty = true, fresh = true;
+    int type = 0, was = 0, phase = 0, pos = 0; bool dirty = true, fresh = true;
 };
 } // namespace
 std::unique_ptr<Effect> make_fx_filter(const ModuleDef& d) { return std::make_unique<Filter>(d); }

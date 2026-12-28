@@ -57,6 +57,7 @@ bool pick(const juce::String& text) {
     for (int k = 0; k < juce::Desktop::getInstance().getNumComponents(); k++) { auto* w = juce::Desktop::getInstance().getComponent(k); if (auto* it = findItem(*w, text)) { click(*it, it->getLocalBounds().getCentre().toFloat()); wait(200); return true; } }
     juce::StringArray all; for (int k = 0; k < juce::Desktop::getInstance().getNumComponents(); k++) collect(*juce::Desktop::getInstance().getComponent(k), all);
     MESSAGE("menu entry not found: " << text << " | have: " << all.joinIntoString("; ").substring(all.joinIntoString("; ").length() - 600));
+    return false;
 }
 void noMenu() { juce::PopupMenu::dismissAllActiveMenus(); wait(100); }
 

@@ -2,7 +2,7 @@
 // The web version renders the cloud into a buffer. Here each voice computes just the cloud samples it needs from the same
 // grain list; only the loudness normalisation needs the whole cloud once. That is always spread over several blocks;
 // until it is done the last measured loudness is used (an estimate from the sample if there is none yet).
-#include "tk/synth.h"
+#include "ramp.h"
 #include "json.hpp"
 namespace tk {
 namespace {
@@ -19,7 +19,7 @@ inline float softClip(float x) {
 }
 
 class Granular final : public SynthBase {
-    struct Voice { double pos; float scale; };
+    struct Voice { double pos; float scale, tune; };
     std::vector<Voice> o; SamplePtr smp; std::string sampleId;
     const int iPos = p("pos"), iSpray = p("spray"), iSize = p("size"), iDens = p("dens"), iScan = p("scan"), iJit = p("pitchJ"), iShim = p("shim"), iRev = p("revP"), iSpread = p("spread"), iTune = p("tune");
     Cloud clouds[2]; int cur = 0, total = 0;               // total = cloud length in frames
@@ -28,6 +28,8 @@ class Granular final : public SynthBase {
     int target = 0;                                        // cloud being measured
     std::vector<float> accL, accR; bool dirty = true, building = false; int wait = 0, next = 0, fade = 0, fadeLen = 1;
     int cpos = 0;                                          // frames of the control chunk already rendered
+    float fk = 1;
+    static float scaleOf(float tune) { return std::exp2(tune / 12) / keyFreq(60); }
 
     bool isCloudParam(int i) const { return i == iPos || i == iSpray || i == iSize || i == iDens || i == iScan || i == iJit || i == iShim || i == iRev || i == iSpread; }
     void layout(Cloud& c) {
@@ -108,7 +110,7 @@ public:
     void prepared() override {
         total = (int)std::floor(sr * kLen + .5); fadeLen = (int)(.08 * sr);
         for (auto& c : clouds) { c.grains.resize(kMaxGrains); c.window.resize((size_t)(kMaxSize * sr) + 2); }
-        accL.resize((size_t)(total / kEvery) + 2); accR.resize(accL.size()); cpos = 0; invalidate();
+        accL.resize((size_t)(total / kEvery) + 2); accR.resize(accL.size()); cpos = 0; fk = followCoef(sr); invalidate();
     }
     void setData(std::string_view json, const SampleBank& bank) override {
         const auto j = nlohmann::json::parse(json.begin(), json.end(), nullptr, false);
@@ -136,6 +138,7 @@ public:
     bool active() const override { return SynthBase::active() || (smp && (dirty || building)); }
     void control() override {
         fade = std::max(0, fade - kChunk);
+        for (size_t i = 0; i < voices.size(); i++) if (voices[i].used && follow(o[i].tune, par(iTune), fk)) o[i].scale = scaleOf(o[i].tune);
         Cloud& now = clouds[cur]; now.gain += (now.goal - now.gain) * .2f;
         cpos = 0;
         if (!smp || fade > 0) return;
@@ -149,7 +152,7 @@ public:
     void post(float*, float*, int n) override { cpos += n; }
     void startVoice(int i, bool legato) override {
         if (legato) return;
-        o[(size_t)i] = { std::fmod((double)counter * 1.37, kLen) * sr, std::exp2(par(iTune) / 12) / keyFreq(60) };
+        o[(size_t)i] = { std::fmod((double)counter * 1.37, kLen) * sr, scaleOf(par(iTune)), par(iTune) };
     }
     bool renderVoice(int i, const VoiceBlock& b, float* l, float* r) override {
         auto& q = o[(size_t)i]; const Cloud& c = clouds[cur];

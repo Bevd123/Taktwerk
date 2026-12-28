@@ -1,5 +1,7 @@
 // Playlist mouse handling: hit testing, one action object per drag, hover.
 #include "views/PlaylistParts.h"
+#include "tk/remix.h"
+#include "views/BrowserSongs.h"
 #include <cmath>
 
 namespace ui {
@@ -41,19 +43,24 @@ PlaylistView::Hit PlaylistView::hit(juce::Point<float> p) const {
     }
     if (!c) return h;
     const auto r = rectOf(*c); const float hh = r.getHeight() < 26 ? 0.f : (float)kHead, ew = std::min(7.f, r.getWidth() / 4); h.clip = c->uid;
-    if (c->type == PClip::Auto && c->ref >= 0 && r.getHeight() >= 30 && y > r.getY() + hh) {
-        const auto& a = P.autos[(size_t)c->ref]; const auto [y0, y1] = autoY(r); const double off = c->off;
+    if (chooserBox(*c).contains(p)) { h.part = Hit::Chooser; return h; }
+    if (c->type == PClip::Audio && checkBox(*c).contains(p)) { h.part = Hit::Check; return h; }
+    const auto ref = curveOf(c->uid); const bool isAuto = c->type == PClip::Auto, curved = isAuto ? c->ref >= 0 : !ref.param.empty();
+    if (curved && r.getHeight() >= 30 && y > r.getY() + hh) {
+        static const ct::Points none; const auto* found = curvePoints(ref); const auto& pts = found ? *found : none; const auto [y0, y1] = autoY(r); const double off = curveOff(ref);
         auto PX = [&](double t) { return r.getX() + (float)((t - off) * px); }; auto PY = [&, lo = y1, hi = y0](double v) { return lo - (float)v * (lo - hi); };
         float best = 9;
-        for (int k = 0; k < (int)a.pts.size(); k++) { const auto& q = a.pts[(size_t)k]; if (q.t < off - 1 || q.t > off + c->d + 1) continue; const float d = p.getDistanceFrom({ PX(q.t), PY(q.v) }); if (d < best) { best = d; h.part = Hit::Point; h.index = k; } }
+        for (int k = 0; k < (int)pts.size(); k++) { const auto& q = pts[(size_t)k]; if (q.t < off - 1 || q.t > off + c->d + 1) continue; const float d = p.getDistanceFrom({ PX(q.t), PY(q.v) }); if (d < best) { best = d; h.part = Hit::Point; h.index = k; } }
         if (h.part == Hit::Point) return h;
         const double t = off + (x - r.getX()) / px;
-        for (int k = 0; k + 1 < (int)a.pts.size(); k++) {
-            const auto &q = a.pts[(size_t)k], &m = a.pts[(size_t)k + 1]; if (q.hold || t < q.t || t > m.t || std::abs(m.v - q.v) <= .02f || (m.t - q.t) * px <= 12) continue;
+        for (int k = 0; k + 1 < (int)pts.size(); k++) {
+            const auto &q = pts[(size_t)k], &m = pts[(size_t)k + 1]; if (q.hold || t < q.t || t > m.t || std::abs(m.v - q.v) <= .02f || (m.t - q.t) * px <= 12) continue;
             const float line = PY(ct::segValue(q, m, (t - q.t) / (m.t - q.t))), dot = (m.t - q.t) * px > 26 ? p.getDistanceFrom({ PX((q.t + m.t) / 2), PY(ct::segValue(q, m, .5)) }) : 99.f;
             if (std::abs(line - y) < 4.5f || dot < 8) { h.part = Hit::Mid; h.index = k; return h; }
         }
-        if (x >= r.getX() + ew && x <= r.getRight() - ew) { h.part = Hit::Curve; return h; }
+        if (!isAuto && y < r.getY() + hh + 10) { const float fi = r.getX() + (float)(c->fadeIn * px), fo = r.getRight() - (float)(c->fadeOut * px); if (std::abs(x - std::max(fi, r.getX() + 4)) < 7) { h.part = Hit::FadeIn; return h; } if (std::abs(x - std::min(fo, r.getRight() - 4)) < 7) { h.part = Hit::FadeOut; return h; } }
+        if (x >= r.getX() + ew && x <= r.getRight() - ew && (isAuto || !pts.empty())) { h.part = Hit::Curve; return h; }
+        if (!isAuto) { if (x < r.getX() + ew) h.part = Hit::Left; else if (x > r.getRight() - ew) h.part = Hit::Right; return h; }
     }
     if (hh > 0 && r.getWidth() > 46 && y < r.getY() + hh && x < std::max((float)headW, r.getX()) + 15 && x > r.getX() + 3) { h.part = Hit::MenuBtn; return h; }
     if (c->type == PClip::Audio && r.getWidth() > 30 && r.getHeight() - hh > 12 && y > r.getY() + hh) {
@@ -106,11 +113,15 @@ std::optional<PlaylistView::Act> PlaylistView::begin(juce::Point<float> p0, juce
     if (o.zone != Hit::Grid) return {};
 
     if (o.track >= 0) curTrack = o.track;
-    const PClip* c = o.clip ? ct::find(P, o.clip) : nullptr; canvas->repaint();
+    const PClip* c = o.clip ? ct::find(P, o.clip) : nullptr; canvas->repaint(); const bool single = mods.isAltDown();
+    if (range && !(c && tool == Select)) { range.reset(); over->repaint(); }
     if (tool == Zoom) return marqueeAct(p0, false, true);
     if (tool == Play) { const double g = grid(mods); seek(floorTo(o.t, g > 0 ? std::min(g, (double)tk::kPPQ) : 0)); if (!s.playing()) s.play(); return none; }
     if (c && o.part == Hit::Fade) { none.end = [this, a = o.clip, b = o.other](juce::ModifierKeys, bool) { change("Crossfade", Playlist, [a, b](Project& q) { ct::crossfade(q, { a, b }); }); s.hint("Crossfade: passende Aus- und Einblende. Die Griffe oben am Clip ändern die Länge."_u); }; return none; }
-    if (mods.isCommandDown() && !mods.isShiftDown() && !(c && o.part == Hit::Point)) { if (c) { if (!selection.erase(c->uid)) selection.insert(c->uid); canvas->repaint(); } return marqueeAct(p0, true, false); }
+    if (c && o.part == Hit::Check) { none.end = [this, sample = c->sample](juce::ModifierKeys, bool) { song::checkGrid(s, sample); }; return none; }
+    if (c && o.part == Hit::Chooser) { none.end = [this, id = o.clip](juce::ModifierKeys, bool) { chooserMenu(id).show(); }; return none; }
+    auto withGroup = [this, single](int64_t u) { ct::Ids ids { u }; if (!single) for (const auto k : tk::remix::members(s.p(), u)) ids.insert(k); return ids; };
+    if (mods.isCommandDown() && !mods.isShiftDown() && !(c && o.part == Hit::Point)) { if (c) { const bool had = selection.count(c->uid) > 0; for (const auto k : withGroup(c->uid)) if (had) selection.erase(k); else selection.insert(k); canvas->repaint(); } return marqueeAct(p0, true, false); }
     if (!c) {
         if (o.track < 0 && tool != Select) return {};
         if (tool == Draw) {
@@ -129,28 +140,35 @@ std::optional<PlaylistView::Act> PlaylistView::begin(juce::Point<float> p0, juce
     if (tool == Slice) return sliceAct(o, mods);
     const int64_t id = c->uid; const auto type = c->type; const int ref = c->ref; const std::string sample = c->sample;
     if (o.part == Hit::MenuBtn) { none.end = [this, id](juce::ModifierKeys, bool) { clipMenu(id, {}).show(); }; return none; }
-    if (!selection.count(id)) selection = { id };
+    if (tool == Select && type == PClip::Audio && o.part == Hit::Body && p0.y > rectOf(*c).getY() + kHead) { selection = withGroup(id); canvas->repaint(); return rangeAct(p0, id); }
+    const bool picked = selection.count(id) > 0;
+    if (!picked) selection = withGroup(id);
     if (o.part != Hit::Point && o.part != Hit::Mid && o.part != Hit::Curve) setSource(type, type == PClip::Audio ? sample : type == PClip::Pattern ? s.p().patterns[(size_t)ref].id : s.p().autos[(size_t)ref].id);
     canvas->repaint();
     if (tool == Slip) return slipAct(p0, id);
     if (mods.isShiftDown() && o.part != Hit::Left && o.part != Hit::Right && o.part != Hit::Point && o.part != Hit::Mid) {
-        auto copies = ct::pick(s.p(), selection); int64_t lead = 0; selection.clear();
+        auto copies = ct::pick(s.p(), selection); tk::ops::regroup(copies); int64_t lead = 0; selection.clear();
         for (auto& k : copies) { const bool isLead = k.uid == id; k.uid = tk::newUid(); if (isLead) lead = k.uid; selection.insert(k.uid); }
         Gest g = s.gesture("Clips klonen"); freshClick = true; return moveAct(p0, lead, g, copies, false);
     }
     if (o.part == Hit::Point) return pointAct(id, o.index, s.gesture("Automationspunkt"), {});
     if (o.part == Hit::Mid) return bendAct(id, o.index, p0);
-    if (o.part == Hit::Curve && (tool == Draw || tool == Paint)) {
-        const auto* k = ct::find(s.p(), id); const auto& a = s.p().autos[(size_t)k->ref]; const auto r = rectOf(*k); const auto [y0, y1] = autoY(r);
-        tk::PAutoPoint q { std::max(0.0, roundTo(o.t - k->t + k->off, pointGrid(mods))), juce::jlimit(0.f, 1.f, (y1 - p0.y) / (y1 - y0)), 0, false, false };
-        int i = 0; while (i < (int)a.pts.size() && a.pts[(size_t)i].t <= q.t) i++;
-        if (i > 0) { q.hold = a.pts[(size_t)i - 1].hold; q.smooth = a.pts[(size_t)i - 1].smooth; }
-        freshClick = true; return pointAct(id, i, s.gesture("Automationspunkt setzen"), q);
-    }
+    if (o.part == Hit::Curve && (tool == Draw || tool == Paint)) { freshClick = true; return addPoint(id, p0, mods); }
     if (o.part == Hit::Left || o.part == Hit::Right) return edgeAct(p0, id, o.part == Hit::Left, mods);
     if (o.part == Hit::FadeIn || o.part == Hit::FadeOut) return fadeAct(id, o.part == Hit::FadeIn);
     if (o.part == Hit::Gain) return gainAct(p0, id);
-    return moveAct(p0, id, s.gesture(selection.size() > 1 ? "Clips verschieben" : "Clip verschieben"), {}, false);
+    auto move = moveAct(p0, id, s.gesture(selection.size() > 1 ? "Clips verschieben" : "Clip verschieben"), {}, false);
+    if (single && picked) {   // Alt+click picks one clip out of its group
+        const auto end = move.end; move.end = [this, end, id](juce::ModifierKeys m, bool moved) { if (end) end(m, moved); if (!moved) select({ id }); };
+    }
+    return move;
+}
+
+PlaylistView::Act PlaylistView::addPoint(int64_t id, juce::Point<float> p0, juce::ModifierKeys mods) {
+    const auto ref = curveOf(id); const auto* k = ct::find(s.p(), id); const auto r = rectOf(*k); const auto [y0, y1] = autoY(r); const bool clipCurve = !ref.param.empty();
+    tk::PAutoPoint q { std::max(0.0, roundTo(T(p0.x) - k->t + curveOff(ref), pointGrid(mods))), juce::jlimit(0.f, 1.f, (y1 - p0.y) / (y1 - y0)), 0, false, false }; if (clipCurve) q.t = std::min(q.t, k->d);
+    int i = 0; if (const auto* pts = curvePoints(ref)) { while (i < (int)pts->size() && (*pts)[(size_t)i].t <= q.t) i++; if (i > 0) { q.hold = (*pts)[(size_t)i - 1].hold; q.smooth = (*pts)[(size_t)i - 1].smooth; } }
+    return pointAct(id, i, s.gesture(clipCurve ? "Kurvenpunkt setzen" : "Automationspunkt setzen"), q);
 }
 
 /** move, and place/clone (added: clips that do not exist before the gesture) */
@@ -203,7 +221,11 @@ PlaylistView::Act PlaylistView::fadeAct(int64_t id, bool in) {
     Gest g = s.gesture(in ? "Einblenden" : "Ausblenden"); Act a; a.scroll = true; canvas->setMouseCursor(juce::MouseCursor::LeftRightResizeCursor);
     a.move = [this, g, id, in](juce::Point<float> p, juce::ModifierKeys m) {
         const double q = m.isAltDown() ? 0 : std::min(grid(m), (double)tk::kStep);
-        g->fromStart(Playlist, [&](Project& x) { auto* c = ct::find(x, id); if (!c) return; const double t = std::clamp(T(p.x), c->t, c->t + c->d); ct::setAudio(x, *c, in ? ct::AudioProp::FadeIn : ct::AudioProp::FadeOut, roundTo(in ? t - c->t : c->t + c->d - t, q)); });
+        g->fromStart(Playlist, [&](Project& x) {
+            auto* c = ct::find(x, id); if (!c) return; const double t = std::clamp(T(p.x), c->t, c->t + c->d), len = roundTo(in ? t - c->t : c->t + c->d - t, q);
+            std::vector<int64_t> ids { id }; if (selection.size() > 1) ids = tk::remix::members(x, id);                     // a group fades together
+            for (const auto u : ids) if (auto* k = ct::find(x, u); k && k->type == PClip::Audio) ct::setAudio(x, *k, in ? ct::AudioProp::FadeIn : ct::AudioProp::FadeOut, len);
+        });
         if (const auto* c = ct::find(s.p(), id)) s.hint((in ? "Einblenden " : "Ausblenden ") + lengthText(in ? c->fadeIn : c->fadeOut));
     };
     a.end = [g](juce::ModifierKeys, bool moved) mutable { finish(g, moved); }; a.cancel = [g]() mutable { finish(g, false); }; return a;
@@ -221,43 +243,56 @@ PlaylistView::Act PlaylistView::gainAct(juce::Point<float> p0, int64_t id) {
     a.end = [g](juce::ModifierKeys, bool moved) mutable { finish(g, moved); }; a.cancel = [g]() mutable { finish(g, false); }; return a;
 }
 
-/** drags an existing automation point, or a new one (added) */
+/** drags an existing curve point, or a new one (added) */
 PlaylistView::Act PlaylistView::pointAct(int64_t id, int i, Gest g, std::optional<tk::PAutoPoint> added) {
-    const auto* c = ct::find(s.p(), id); const int ai = c->ref; const tk::PAutoPoint from = added ? *added : s.p().autos[(size_t)ai].pts[(size_t)i];
-    auto apply = [g, ai, i, added](const std::function<void(tk::PAuto&)>& f) {
-        g->fromStart(Autos, [&](Project& x) { auto& a = x.autos[(size_t)ai]; if (added) a.pts.insert(a.pts.begin() + i, *added); if (f) f(a); });
+    const auto ref = curveOf(id); const auto* c = ct::find(s.p(), id); const tk::PAutoPoint from = added ? *added : (*curvePoints(ref))[(size_t)i];
+    auto apply = [this, g, ref, i, added](const std::function<void(ct::Points&, double&)>& f) {
+        g->fromStart(curveWhat(ref), [&](Project& x) { editCurve(x, ref, [&](ct::Points& p, double& len) { if (added) p.insert(p.begin() + i, *added); if (f) f(p, len); }); });
     };
+    const bool clipCurve = !ref.param.empty(); juce::ignoreUnused(c);
     if (added) apply({});
     Act a; canvas->setMouseCursor(juce::MouseCursor::DraggingHandCursor); auto touched = std::make_shared<bool>(added.has_value());
-    a.move = [this, apply, id, i, from, touched, isNew = added.has_value()](juce::Point<float> p, juce::ModifierKeys m) {
-        const auto* k = ct::find(s.p(), id); if (!k) return; const PClip c = *k; const auto r = rectOf(c); const auto [y0, y1] = autoY(r);
-        apply([&](tk::PAuto& au) {
-            auto& q = au.pts[(size_t)i]; const double lo = i > 0 ? au.pts[(size_t)i - 1].t : 0, hi = i + 1 < (int)au.pts.size() ? au.pts[(size_t)i + 1].t : 1e12;
-            if (!m.isShiftDown() || isNew) q.t = std::clamp(roundTo(T(p.x) - c.t + c.off, pointGrid(m)), lo, hi);
-            const float v = (y1 - p.y) / (y1 - y0); q.v = juce::jlimit(0.f, 1.f, m.isCommandDown() ? from.v + (v - from.v) * .2f : v); au.len = std::max(au.len, q.t);
+    a.move = [this, apply, ref, id, i, from, touched, clipCurve, isNew = added.has_value()](juce::Point<float> p, juce::ModifierKeys m) {
+        const auto* k = ct::find(s.p(), id); if (!k) return; const PClip clip = *k; const auto r = rectOf(clip); const auto [y0, y1] = autoY(r); const double off = curveOff(ref);
+        apply([&, y0 = y0, y1 = y1](ct::Points& pts, double& len) {
+            auto& q = pts[(size_t)i]; const double lo = i > 0 ? pts[(size_t)i - 1].t : clipCurve ? 0 : 0, hi = i + 1 < (int)pts.size() ? pts[(size_t)i + 1].t : clipCurve ? clip.d : 1e12;
+            if (!m.isShiftDown() || isNew) q.t = std::clamp(roundTo(T(p.x) - clip.t + off, pointGrid(m)), lo, std::max(lo, hi));
+            const float v = (y1 - p.y) / (y1 - y0); q.v = juce::jlimit(0.f, 1.f, m.isCommandDown() ? from.v + (v - from.v) * .2f : v); len = std::max(len, q.t);
         });
-        *touched = true; const auto& au = s.p().autos[(size_t)c.ref]; s.hint(str(au.name) + ": " + autoText(c.ref, au.pts[(size_t)i].v) + " bei " + position(s.p(), c.t + au.pts[(size_t)i].t - c.off));
+        *touched = true; if (const auto* pts = curvePoints(ref)) s.hint(curveName(ref) + ": " + valueText(ref, (*pts)[(size_t)i].v) + " bei " + position(s.p(), clip.t + (*pts)[(size_t)i].t - off));
     };
     a.end = [g, touched](juce::ModifierKeys, bool) mutable { finish(g, *touched); }; a.cancel = [g]() mutable { finish(g, false); }; return a;
 }
 
 /** bends the segment; a click without movement sets a point on the curve instead */
 PlaylistView::Act PlaylistView::bendAct(int64_t id, int seg, juce::Point<float> from) {
-    const int ai = ct::find(s.p(), id)->ref; Gest g = s.gesture("Kurve biegen"); Act a; canvas->setMouseCursor(juce::MouseCursor::UpDownResizeCursor);
-    a.move = [this, g, id, ai, seg](juce::Point<float> p, juce::ModifierKeys) {
+    const auto ref = curveOf(id); Gest g = s.gesture("Kurve biegen"); Act a; canvas->setMouseCursor(juce::MouseCursor::UpDownResizeCursor);
+    a.move = [this, g, id, ref, seg](juce::Point<float> p, juce::ModifierKeys) {
         const auto* c = ct::find(s.p(), id); if (!c) return; const auto [y0, y1] = autoY(rectOf(*c)); const double v = juce::jlimit(0.f, 1.f, (y1 - p.y) / (y1 - y0));
-        g->fromStart(Autos, [&](Project& x) { auto& au = x.autos[(size_t)ai]; au.pts[(size_t)seg].c = ct::curvatureFor(au.pts[(size_t)seg], au.pts[(size_t)seg + 1], v); });
-        s.hint("Krümmung "_u + juce::String(juce::roundToInt(s.p().autos[(size_t)ai].pts[(size_t)seg].c * 100)) + " %");
+        g->fromStart(curveWhat(ref), [&](Project& x) { editCurve(x, ref, [&](ct::Points& pts, double&) { pts[(size_t)seg].c = ct::curvatureFor(pts[(size_t)seg], pts[(size_t)seg + 1], v); }); });
+        if (const auto* pts = curvePoints(ref)) s.hint("Krümmung "_u + juce::String(juce::roundToInt((*pts)[(size_t)seg].c * 100)) + " %");
     };
-    a.end = [this, g, id, ai, seg, from](juce::ModifierKeys m, bool moved) mutable {
+    a.end = [this, g, id, ref, seg, from](juce::ModifierKeys m, bool moved) mutable {
         if (moved) return finish(g, true);
         finish(g, false); if (tool != Draw && tool != Paint) return;
-        const auto* c = ct::find(s.p(), id); if (!c) return; const double t = std::max(0.0, roundTo(c->off + (from.x - rectOf(*c).getX()) / px, pointGrid(m))); const auto& pts = s.p().autos[(size_t)ai].pts;
-        if (t <= pts[(size_t)seg].t || t >= pts[(size_t)seg + 1].t) return;
-        const tk::PAutoPoint q { t, (float)ct::curveValue(pts, t), 0, false, pts[(size_t)seg].smooth };
-        change("Automationspunkt setzen", Autos, [&](Project& x) { auto& l = x.autos[(size_t)ai].pts; l[(size_t)seg].c = 0; l.insert(l.begin() + seg + 1, q); }); freshClick = true;
+        const auto* c = ct::find(s.p(), id); const auto* pts = curvePoints(ref); if (!c || !pts) return; const double t = std::max(0.0, roundTo(curveOff(ref) + (from.x - rectOf(*c).getX()) / px, pointGrid(m)));
+        if (t <= (*pts)[(size_t)seg].t || t >= (*pts)[(size_t)seg + 1].t) return;
+        const tk::PAutoPoint q { t, (float)ct::curveValue(*pts, t), 0, false, (*pts)[(size_t)seg].smooth };
+        curveCommand(ref, "Automationspunkt setzen", [&](ct::Points& l, double&) { l[(size_t)seg].c = 0; l.insert(l.begin() + seg + 1, q); }); freshClick = true;
     };
     a.cancel = [g]() mutable { finish(g, false); }; return a;
+}
+
+/** selects a stretch of time inside an audio clip for the remix menu */
+PlaylistView::Act PlaylistView::rangeAct(juce::Point<float> p0, int64_t id) {
+    range.reset(); over->repaint(); const double t0 = T(p0.x); Act a; a.scroll = true;
+    a.move = [this, id, t0](juce::Point<float> p, juce::ModifierKeys m) {
+        const auto* c = ct::find(s.p(), id); if (!c) return; const double g = grid(m);
+        const double x = std::clamp(roundTo(t0, g), c->t, c->t + c->d), y = std::clamp(roundTo(T(p.x), g), c->t, c->t + c->d);
+        if (x == y) range.reset(); else range = Range { id, std::min(x, y), std::max(x, y) };
+        over->repaint(); if (range) s.hint("Bereich "_u + position(s.p(), range->from) + " bis " + position(s.p(), range->to) + ", " + lengthText(range->to - range->from) + ". Rechtsklick: Remix");
+    };
+    return a;
 }
 
 PlaylistView::Act PlaylistView::slipAct(juce::Point<float> p0, int64_t id) {
@@ -286,7 +321,10 @@ PlaylistView::Act PlaylistView::paintAct(const Hit& o, juce::ModifierKeys mods) 
 
 PlaylistView::Act PlaylistView::eraseAct(const Hit& o) {
     Gest g = s.gesture("Clips löschen"_u);
-    auto kill = [this, g](const Hit& h) { if (h.zone != Hit::Grid || !h.clip) return; selection.erase(h.clip); g->add(Playlist, [&](Project& x) { ct::removeClips(x, { h.clip }); }); };
+    auto kill = [this, g](const Hit& h) {
+        if (h.zone != Hit::Grid || !h.clip) return; ct::Ids ids { h.clip }; if (!juce::ModifierKeys::currentModifiers.isAltDown() && !lastMods.isAltDown()) for (const auto k : tk::remix::members(s.p(), h.clip)) ids.insert(k);
+        for (const auto k : ids) selection.erase(k); g->add(Playlist, [&](Project& x) { ct::removeClips(x, ids); });
+    };
     kill(o); Act a; a.move = [this, kill](juce::Point<float> p, juce::ModifierKeys) { kill(hit(p)); };
     a.end = [g](juce::ModifierKeys, bool) mutable { finish(g, true); }; a.cancel = [g]() mutable { finish(g, false); }; return a;
 }
@@ -306,7 +344,7 @@ PlaylistView::Act PlaylistView::marqueeAct(juce::Point<float> p0, bool add, bool
         marquee = juce::Rectangle<float>::leftTopRightBottom(std::min(ax, p.x), std::min(ay, by), std::max(ax, p.x), std::max(ay, by));
         if (zoom) return;
         const double from = std::min(t0, T(p.x)), to = std::max(t0, T(p.x)); auto sel = base;
-        for (const auto& c : s.p().clips) { const auto r = rectOf(c); if (c.t < to && c.t + c.d > from && r.getY() < marquee->getBottom() && r.getBottom() > marquee->getY()) sel.insert(c.uid); }
+        for (const auto& c : s.p().clips) { const auto r = rectOf(c); if (c.t < to && c.t + c.d > from && r.getY() < marquee->getBottom() && r.getBottom() > marquee->getY()) { if (c.group.empty()) sel.insert(c.uid); else for (const auto k : tk::remix::members(s.p(), c.uid)) sel.insert(k); } }
         if (sel != selection) { selection = std::move(sel); canvas->repaint(); }
         s.hint(juce::String((int)selection.size()) + " Clips ausgewählt"_u);
     };
@@ -384,8 +422,10 @@ std::optional<PlaylistView::Act> PlaylistView::rightDown(juce::Point<float> p, j
     if (o.zone != Hit::Grid) return {};
     if (tool == Zoom) { zoomAt(1 / 1.6, p.x); return {}; }
     if (c && o.part == Hit::Point && !force) {
-        const int ai = c->ref, i = o.index; if (s.p().autos[(size_t)ai].pts.size() > 1) change("Automationspunkt löschen"_u, Autos, [ai, i](Project& x) { auto& l = x.autos[(size_t)ai].pts; l.erase(l.begin() + i); }); hot = {}; return {};
+        const auto ref = curveOf(o.clip); const int i = o.index; const auto* pts = curvePoints(ref);
+        if (pts && (pts->size() > 1 || !ref.param.empty())) curveCommand(ref, "Automationspunkt löschen"_u, [i](ct::Points& l, double&) { l.erase(l.begin() + i); }); hot = {}; return {};
     }
+    if (c && o.part == Hit::Chooser) { chooserMenu(o.clip).show(); return {}; }
     if (c && (o.part == Hit::Point || o.part == Hit::Mid)) { pointMenu(o.clip, o.index).show(); return {}; }
     if (c && (tool == Draw || tool == Paint || tool == Delete) && !force) return eraseAct(o);
     if (c) clipMenu(o.clip, o.t).show(); else gridMenu(o.track, o.t).show();
@@ -399,6 +439,10 @@ void PlaylistView::doubleClick(const juce::MouseEvent& e) {
     if (o.zone != Hit::Grid || !o.clip || (tool != Draw && tool != Paint && tool != Select)) return;
     stopAct(e.mods, false);
     if (o.part == Hit::Point) return pointValue(o.clip, o.index);
+    if (o.part == Hit::Chooser || o.part == Hit::Check) return;
+    if (const auto ref = curveOf(o.clip); !ref.param.empty() && !curvePoints(ref) && e.position.y > rectOf(*ct::find(s.p(), o.clip)).getY() + kHead && o.part != Hit::FadeIn && o.part != Hit::FadeOut) {   // the first point of an empty curve
+        act = addPoint(o.clip, e.position, e.mods); actFrom = e.position; freshClick = true; return;
+    }
     if (o.part == Hit::Gain) return change("Clip-Pegel", Playlist, [id = o.clip](Project& x) { if (auto* c = ct::find(x, id)) c->gain = 1; });
     if (o.part == Hit::FadeIn || o.part == Hit::FadeOut) return change("Blende entfernen", Playlist, [id = o.clip, in = o.part == Hit::FadeIn](Project& x) { if (auto* c = ct::find(x, id)) (in ? c->fadeIn : c->fadeOut) = 0; });
     if (o.part == Hit::Curve || o.part == Hit::Mid) return;
@@ -414,7 +458,9 @@ void PlaylistView::hover(const juce::MouseEvent& e) {
             case Hit::Left: cur = juce::MouseCursor::LeftRightResizeCursor; tip = "Linker Rand: Ziehen kürzt, der Inhalt bleibt stehen"_u; break;
             case Hit::Right: cur = juce::MouseCursor::LeftRightResizeCursor; tip = c->type == PClip::Audio ? "Rechter Rand: Ziehen ändert die Länge, mit Umschalt dehnen"_u : "Rechter Rand: Ziehen ändert die Länge"_u; break;
             case Hit::MenuBtn: cur = juce::MouseCursor::PointingHandCursor; tip = "Clip-Menü"_u; break;
-            case Hit::Point: cur = juce::MouseCursor::DraggingHandCursor; tip = autoText(c->ref, s.p().autos[(size_t)c->ref].pts[(size_t)o.index].v) + ". Ziehen, Doppelklick = Wert, Rechtsklick = löschen"_u; break;
+            case Hit::Point: cur = juce::MouseCursor::DraggingHandCursor; if (const auto ref = curveOf(c->uid); const auto* pts = curvePoints(ref)) tip = curveName(ref) + ": " + valueText(ref, (*pts)[(size_t)o.index].v) + ". Ziehen, Doppelklick = Wert, Rechtsklick = löschen"_u; break;
+            case Hit::Check: cur = juce::MouseCursor::PointingHandCursor; tip = "Das Taktraster ist unsicher: kurz anhören und bestätigen"_u; break;
+            case Hit::Chooser: cur = juce::MouseCursor::PointingHandCursor; tip = "Kurve im Clip wählen: Lautstärke, Tonhöhe, Tempo, EQ, Filter"_u; break;
             case Hit::Mid: cur = juce::MouseCursor::UpDownResizeCursor; tip = "Linie ziehen biegt die Kurve, Klick setzt einen Punkt, Rechtsklick = Kurvenform"_u; break;
             case Hit::Curve: cur = juce::MouseCursor::CrosshairCursor; tip = "Klick setzt einen Punkt, die Titelzeile verschiebt den Clip"_u; break;
             case Hit::FadeIn: cur = juce::MouseCursor::LeftRightResizeCursor; tip = "Einblenden ziehen, Doppelklick = aus"_u; break;

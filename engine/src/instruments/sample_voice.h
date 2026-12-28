@@ -27,8 +27,9 @@ struct SampleCursor {
         else { y0 = at(d, i - 1); y1 = at(d, i); y2 = at(d, i + 1); y3 = at(d, i + 2); }
         return y1 + .5f * f * (y2 - y0 + f * (2 * y0 - 5 * y1 + 4 * y2 - y3 + f * (3 * (y1 - y2) + y3 - y0)));
     }
-    /** OVERWRITES n frames, silence past the end of the sample */
-    void render(float* l, float* r, int n, double step) {
+    /** OVERWRITES n frames, silence past the end of the sample. Tag makes a second copy for a second call site, so the compiler
+     *  keeps inlining (and rounding) the main one as if it were alone */
+    template <int Tag = 0> void render(float* l, float* r, int n, double step) {
         const float *dl = s->left(), *dr = s->right(); const bool stereo = !s->ch[1].empty(); const double end = s->frames();
         for (int k = 0; k < n; k++) {
             if (loop) { while (pos >= e) pos -= e - a; }

@@ -52,7 +52,7 @@ private:
         if (immediate) split(bass.y);
     }
     const int iWidth, iBass, iHaas, iRot, iMid, iSide;
-    double sr = 44100; int ph = 0; Svf lo1, lo2, hi1, hi2; Delay lineL, lineR; Glide same, cross, co, si, bass, dl, dr;
+    double sr = 44100; int ph = 0; Svf lo1, lo2, hi1, hi2; Delay lineL, lineR; DynGlide same, cross, co, si, bass, dl, dr;
 };
 }
 std::unique_ptr<Effect> make_fx_stereo(const ModuleDef& d) { return std::make_unique<Stereo>(d); }

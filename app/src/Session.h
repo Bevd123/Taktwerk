@@ -16,7 +16,7 @@ inline juce::String operator""_u(const char* s, size_t n) { return juce::String:
 enum Change : uint32_t { Channels = 1, Notes = 2, Patterns = 4, Playlist = 8, Mixer = 16, Autos = 32, Samples = 64, Params = 128, Whole = 256 /* other project loaded, undo */, State = 512 /* UiState */, Transport = 1024 };
 
 struct ClipSource { tk::PClip::Type type = tk::PClip::Pattern; std::string id; };                             // pattern id, auto id or sample id
-struct PluginRef { std::string channel; int insert = -1; std::string fx, sample; int64_t clip = 0; bool operator==(const PluginRef&) const = default; };   // channel id, insert + fx id, or sample id (+ clip) for the sample editor
+struct PluginRef { std::string channel; int insert = -1; std::string fx, sample; int64_t clip = 0, to = 0; bool operator==(const PluginRef&) const = default; };   // channel id, insert + fx id, sample id (+ clip) for the sample editor, or two clips for the transition assistant
 struct UiState {
     bool song = false; std::string channel, pattern; int insert = 1; ClipSource source;
     double snap = 24, playlistSnap = 384;                                                                      // ticks, 0 = off
@@ -25,6 +25,8 @@ struct UiState {
 /** min/max overview of a sample for drawing; built once per sample */
 struct Peaks { static constexpr int kStep = 64; std::vector<std::vector<std::pair<float, float>>> levels; /* 64, 256, 1024 … frames per entry */ std::pair<float, float> range(int a, int b) const; int frames = 0; };
 
+/** reads an audio file into a new sample (fresh id, name of the file, original bytes of compressed songs for the project file). Any thread; throws std::runtime_error with a German message */
+std::shared_ptr<tk::Sample> loadSample(const juce::File&);
 class Session : private juce::Timer {
 public:
     struct Listener { virtual ~Listener() = default; virtual void changed(uint32_t what) = 0; };
@@ -46,13 +48,16 @@ public:
     private: friend class Session; void commit(); Gesture(Session&, juce::String); Session& s; juce::String label; tk::ProjectPtr begin; uint32_t touched = 0; bool over = false;
     };
     std::unique_ptr<Gesture> gesture(const juce::String& label);
+    tk::ProjectPtr settled() const { return active ? active->begin : cur; }                                 // without an open preview or drag: what may be saved
+    /** results of background work about things already in the project (song analysis): no undo step of its own, every remembered state gets it too. f must do nothing where it does not apply */
+    void amend(uint32_t what, const std::function<void(tk::Project&)>& f);
     void undo(); void redo();   // while a gesture is open, undo cancels it instead
-    juce::String undoLabel() const, redoLabel() const; bool dirty() const { return cur != saved; }
+    juce::String undoLabel() const, redoLabel() const; bool dirty() const { return cur != saved; } int document() const { return docs; } /* counts opened projects */ void markSaved(tk::ProjectPtr p, const juce::File& f, int doc) { if (doc != docs) return; saved = std::move(p); path = f; notify(State); }   // after saving a snapshot in the background
 
     // files
     void open(tk::ProjectPtr, const juce::File& = {}); bool openFile(const juce::File&); bool saveFile(const juce::File&); juce::File file() const { return path; }
-    std::string importAudio(const juce::File&); tk::Audio decode(const juce::File&); juce::AudioFormatManager formats;    // importAudio: sample id, "" and a toast on failure
-    bool importStems(const juce::Array<juce::File>&, double tick);
+    static void installDecoder(); static tk::ProjectPtr newProject(); /* empty, with a limiter on the master: two mastered songs at once exceed full scale */ std::string importAudio(const juce::File&); tk::Audio decode(const juce::File&); juce::AudioFormatManager formats;    // importAudio: sample id, "" and a toast on failure
+    std::function<void(const juce::String& title, const juce::String& text)> warn; /* message that has to be read */ std::function<void(const std::vector<int64_t>&, const juce::File& stemFile /* a single .stem.mp4, else none */)> stemsPlaced; /* new clips, one group: gets them a common beat grid */ bool importStems(const juce::Array<juce::File>&, double tick);
     std::shared_ptr<const Peaks> peaks(const std::string& sampleId);
 
     // parameters by path ("mx/1/vol", "ch/<id>/p/fCut" …)
@@ -76,7 +81,7 @@ public:
     void flush();                                                                                              // hand the current snapshot to the engine now
 private:
     void set(tk::ProjectPtr, uint32_t what); void notify(uint32_t what); void timerCallback() override; void fixState();
-    tk::ProjectPtr cur, saved; std::vector<std::pair<juce::String, tk::ProjectPtr>> undos, redos; juce::File path; juce::ListenerList<Listener> listeners; std::unique_ptr<tk::Engine> eng; bool stale = false; juce::uint32 flushed = 0; int sentMode = -1; Gesture* active = nullptr;
+    tk::ProjectPtr cur, saved; std::vector<std::pair<juce::String, tk::ProjectPtr>> undos, redos; juce::File path; juce::ListenerList<Listener> listeners; std::unique_ptr<tk::Engine> eng; bool stale = false; juce::uint32 flushed = 0; int sentMode = -1, docs = 0; Gesture* active = nullptr;
     std::map<std::string, std::pair<tk::SamplePtr, std::shared_ptr<const Peaks>>> peakCache; std::map<std::pair<std::string, int>, int64_t> held; int64_t liveId = 1;
 };
 } // namespace ui

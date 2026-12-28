@@ -23,7 +23,7 @@ target_link_libraries(Taktwerk PRIVATE tkui)
 add_custom_command(TARGET Taktwerk POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_SOURCE_DIR}/assets $<TARGET_FILE_DIR:Taktwerk>/assets)
 file(GLOB UITESTS CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/tests/ui/*.cpp)
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")   # sends real X11 events
-  list(FILTER UITESTS EXCLUDE REGEX "test_ctrl_d")
+  list(FILTER UITESTS EXCLUDE REGEX "test_ctrl_(d|i)")
 endif()
 if(TK_UI_EXCLUDE)   # regex, for building while somebody else is still writing a test
   list(FILTER UITESTS EXCLUDE REGEX "${TK_UI_EXCLUDE}")

@@ -1,5 +1,5 @@
 // Organ: nine drawbars in one wave per voice, percussion, key click and a rotary speaker. Port of js/audio/instruments/organ.js.
-#include "tk/synth.h"
+#include "ramp.h"
 #include <array>
 #include <string>
 namespace tk {
@@ -9,8 +9,18 @@ constexpr int kHarm[kBars] = { 1, 3, 2, 4, 6, 8, 10, 12, 16 };
 constexpr int kOrder[kBars] = { 0, 2, 1, 3, 4, 5, 6, 7, 8 };   // drawbars by ascending harmonic
 
 class Organ final : public SynthBase {
-    struct Voice { float ph = 0, percPh = 0, perc = 0, percK = 0, click = 0; int mult = 0; double noise = 0; Svf bp; };
-    std::vector<Voice> o;
+    struct Voice { float ph = 0, percPh = 0, perc = 0, percK = 0, click = 0, level = 0, decay = 0, oldPh = 0; int mult = 0, oldMult = 0; int64_t age = 0; double noise = 0; Svf bp; XFade xf; };
+    std::vector<Voice> o; float fk = 1;
+    float decayCoef(float seconds) const { return std::exp(-1 / (std::max(1e-4f, seconds / 4) * (float)sr)); }
+    /** percussion of a held note follows level, decay and harmonic; switching it on needs a new key press */
+    void follows(Voice& q) {
+        if (!q.mult) return;
+        const float before = q.level;
+        if (follow(q.decay, par(iPercD), fk)) q.percK = decayCoef(q.decay);
+        if (follow(q.level, par(iPercV), fk)) q.perc = before > 0 ? q.perc * (q.level / before) : q.level * .55f * std::pow(q.percK, (float)q.age);
+        const int pc = (int)par(iPerc), want = pc == 0 ? -1 : pc == 1 ? 2 : 3;
+        if (q.xf.left == 0 && want != q.mult) { q.oldMult = q.mult; q.oldPh = q.percPh; q.mult = want; q.xf.start(sr); }   // -1 = faded out
+    }
     const int iDb = p("db1"), iPerc = p("perc"), iPercV = p("percV"), iPercD = p("percD"), iClick = p("click"), iLes = p("les"), iLesA = p("lesA"), iTone = p("tone");
     std::vector<float> tab, sine, noise; float amp[kBars] = {};   // tab[k]: sum of the k+1 lowest harmonics, for culling above Nyquist
     Smooth tone, hz, dry, wet, depth; Svf lp; Delay dl[2]; float rx = 1, ry = 0, wc = 1, ws = 0; bool dirty = true;
@@ -29,7 +39,7 @@ public:
     }
     void prepared() override {
         const float s = (float)sr; noise.resize((size_t)(2 * s)); Rng rnd(77); for (auto& x : noise) x = (float)(rnd.next() * 2 - 1);
-        for (auto& x : o) x = {};
+        for (auto& x : o) x = {}; fk = followCoef(sr);
         tone.time(.015, sr / kChunk); hz.time(.6, sr / kChunk); dry.time(.02, sr); wet.time(.02, sr); depth.time(.015, sr);
         for (auto& d : dl) d.prepare((int)(.02 * sr)); lp.reset(); rx = 1; ry = 0; hz.snap(.8f); dirty = true;
     }
@@ -48,7 +58,7 @@ public:
         if (legato) return;
         if (dirty) { build(); dirty = false; }
         auto& q = o[(size_t)i]; q = {};
-        const int pc = (int)par(iPerc); if (pc) { q.mult = pc == 1 ? 2 : 3; q.perc = par(iPercV) * .55f; q.percK = std::exp(-1 / (std::max(1e-4f, par(iPercD) / 4) * (float)sr)); }
+        const int pc = (int)par(iPerc); if (pc) { q.mult = pc == 1 ? 2 : 3; q.level = par(iPercV); q.decay = par(iPercD); q.perc = q.level * .55f; q.percK = decayCoef(q.decay); }
         q.click = par(iClick) * .9f; q.noise = std::fmod(counter * .37, 1.7) * sr; q.bp.set(Svf::BP, 2600, .8f, 0, sr);
     }
     bool renderVoice(int i, const VoiceBlock& b, float* l, float* r) override {
@@ -58,10 +68,16 @@ public:
         for (int k = 0; k < b.n; k++) { l[k] = Wave::read(t, ph); ph += inc; ph -= (float)(int)ph; }
         q.ph = ph;
         if (q.perc > 1e-6f) {
-            const float pi = std::min(b.freq * q.mult, .5f * (float)sr) * dt; float x = q.percPh, e = q.perc;
-            for (int k = 0; k < b.n; k++) { l[k] += Wave::read(sine.data(), x) * e; e *= q.percK; x += pi; x -= (float)(int)x; }
+            const float pi = std::min(b.freq * std::max(q.mult, 0), .5f * (float)sr) * dt; float x = q.percPh, e = q.perc;
+            if (q.xf.left > 0) {
+                const float po = std::min(b.freq * std::max(q.oldMult, 0), .5f * (float)sr) * dt; float y = q.oldPh;
+                for (int k = 0; k < b.n; k++) { const float w = q.xf.old(k), a = q.mult > 0 ? Wave::read(sine.data(), x) : 0.f, c = q.oldMult > 0 ? Wave::read(sine.data(), y) : 0.f; l[k] += (a + (c - a) * w) * e; e *= q.percK; x += pi; x -= (float)(int)x; y += po; y -= (float)(int)y; }
+                q.oldPh = y; q.xf.advance(b.n);
+            } else if (q.mult > 0) for (int k = 0; k < b.n; k++) { l[k] += Wave::read(sine.data(), x) * e; e *= q.percK; x += pi; x -= (float)(int)x; }
+            else for (int k = 0; k < b.n; k++) e *= q.percK;
             q.percPh = x; q.perc = e;
         }
+        q.age += b.n;
         if (q.click > 1e-6f) {
             const float k0 = std::exp(-1 / (.0035f * (float)sr));
             for (int k = 0; k < b.n; k++) {
@@ -73,6 +89,7 @@ public:
         return true;
     }
     void control() override {
+        for (size_t i = 0; i < voices.size(); i++) if (voices[i].used) follows(o[i]);
         bool moved = dirty;
         for (int k = 0; k < kBars; k++) { const float to = barGain(par(iDb + k)), d = to - amp[k]; if (d != 0) { amp[k] = std::abs(d) < 1e-5f ? to : amp[k] + d * (1 - std::exp(-kChunk / (.012f * (float)sr))); moved = true; } }
         if (moved) { build(); dirty = false; }

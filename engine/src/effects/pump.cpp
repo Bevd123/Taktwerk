@@ -37,26 +37,28 @@ public:
         table[kN] = table[0];                                        // the loop interpolates back to its start
     }
     void prepare(double sampleRate) override {
-        sr = sampleRate; count = 0;
+        sr = sampleRate; count = 0; div = divWanted(); playing = false; song = 0; blend = 1;
         for (auto* g : { &amt, &filt, &out }) g->time(sr);
         freq.time(sr, kCtl); ctl.reset(); lp.reset(); offset = v[(size_t)iOff]; phase = wrap(offset); apply(true); tempo();
     }
     void setParam(int i, float x, bool immediate) override {
         v[(size_t)i] = x;
-        if (i == iOff) { phase = wrap(phase + x - offset); offset = x; }
-        if (i == iDiv) tempo();
+        if (i == iOff) { phase = wrap(phase + x - offset); oldPhase = wrap(oldPhase + x - offset); offset = x; }
+        if (i == iDiv && immediate) { div = divWanted(); blend = 1; tempo(); }
         apply(immediate);
     }
     void setTempo(double b) override { bpm = b > 0 ? b : bpm; tempo(); }
-    void transport(bool playing, double tick) override { if (playing) phase = wrap(tick / kPPQ / beats() + offset); }
+    void transport(bool rolling, double tick) override { playing = rolling; if (rolling) { song = tick / kPPQ; phase = wrap(song / beats() + offset); blend = 1; } }
     double tail() const override { return .1; }
     float gainReduction() const override { return gr.load(std::memory_order_relaxed); }
 
     void process(float* l, float* r, int n, const float*, const float*) override {
         sanitise(l, n); sanitise(r, n); float low = 1;
         for (int i = 0; i < n; i++) {
-            const float x = (float)phase * kN; const int k = std::min((int)x, kN - 1);
-            const float raw = table[(size_t)k] + (x - (float)k) * (table[(size_t)k + 1] - table[(size_t)k]);
+            if (divWanted() != div && blend >= 1) redivide();
+            float raw = curve(phase);
+            if (blend < 1) { const float old = curve(oldPhase); raw = old + blend * (raw - old); oldPhase = wrap(oldPhase + oldInc); blend = std::min(1.f, blend + (float)(1 / (.03 * sr))); }
+            if (playing) song += bpm / 60 / sr;
             const float env = ctl.tick(raw);
             phase += inc; if (phase >= 1) phase -= std::floor(phase);
             if (count == 0) control(env);
@@ -71,7 +73,14 @@ private:
     static double wrap(double x) { return x - std::floor(x); }
     double beats() const {                                           // note lengths of the web version, in quarters
         static constexpr double B[16] = { 16, 8, 4, 3, 2, 1.5, 4.0 / 3, 1, .75, 2.0 / 3, .5, .375, 1.0 / 3, .25, 1.0 / 6, .125 };
-        return B[clampv((int)std::lround(v[(size_t)iDiv]), 0, 15)];
+        return B[div];
+    }
+    int divWanted() const { return clampv((int)std::lround(v[(size_t)iDiv]), 0, 15); }
+    float curve(double ph) const { const float x = (float)ph * kN; const int k = std::min((int)x, kN - 1); return table[(size_t)k] + (x - (float)k) * (table[(size_t)k + 1] - table[(size_t)k]); }
+    /** a live change of the note value: back onto the beat of the song at once, blended over 30 ms; a further change waits */
+    void redivide() {
+        oldPhase = phase; oldInc = inc; div = divWanted(); tempo();
+        if (playing) { phase = wrap(song / beats() + offset); blend = 0; }
     }
     void tempo() { inc = bpm / 60 / beats() / sr; }
     void apply(bool immediate) {
@@ -93,8 +102,8 @@ private:
         flushTiny(ctl); flushTiny(lp);
     }
     const int iDiv, iAmt, iFilt, iOff, iSmooth, iOut;
-    std::vector<float> table; Svf ctl, lp; Glide amt, filt, out, freq;
-    double sr = 44100, bpm = 120, phase = 0, inc = 0; float offset = 0, cutoff = -1; int count = 0; std::atomic<float> gr { 0 };
+    std::vector<float> table; Svf ctl, lp; DynGlide amt, filt, out, freq;
+    double sr = 44100, bpm = 120, phase = 0, inc = 0; double song = 0 /* quarters since the song start */, oldPhase = 0, oldInc = 0; float offset = 0, cutoff = -1, blend = 1; int count = 0, div = 0; bool playing = false; std::atomic<float> gr { 0 };
 };
 }
 std::unique_ptr<Effect> make_fx_pump(const ModuleDef& d) { return std::make_unique<Pump>(d); }

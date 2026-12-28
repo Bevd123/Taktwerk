@@ -1,4 +1,5 @@
 // Exciter: new overtones above a corner frequency, saturated bass below. Port of 'exciter' in effects/drive.js.
+#include "tk/crossfade.h"
 #include "tk/fxlfo.h"
 #include "tk/api.h"
 #include <array>
@@ -31,12 +32,12 @@ class Exciter final : public Effect {
 public:
     explicit Exciter(const ModuleDef& d) : Effect(d), iFreq(p("freq")), iAmt(p("amt")), iDrive(p("drive")), iChar(p("char")), iBass(p("bass")), iBf(p("bf")), iOut(p("out")) { tables(); }
     void prepare(double s) override {
-        sr = s; phase = 0; swapT = -1; hold = (int)(.014 * s); back = (int)(.024 * s); dirty = true;
+        sr = s; phase = 0; fade.prepare(4 * s); dirty = true;
         for (auto* q : { &freq, &bf }) q->time(.012, s / kCtl);
         for (auto* q : { &gain, &wet, &bass, &out }) q->time(.012, s);
-        fade.time(.0025, s); fade.snap(1); for (auto* f : { &hp, &hp2, &lp, &bhp, &blp }) f->reset();
+        for (auto* f : { &hp, &hp2, &lp, &bhp, &blp }) f->reset();
         for (int c = 0; c < 2; c++) { for (int k = 0; k < 2; k++) { up[c][k].reset(); down[c][k].reset(); } delay[c].prepare(64); pad[c] = 0; }
-        mode = (int)v[(size_t)iChar];
+        mode = was = (int)v[(size_t)iChar];
         for (size_t i = 0; i < v.size(); i++) setParam((int)i, v[i], true);
     }
     void setParam(int i, float x, bool now) override {
@@ -46,10 +47,7 @@ public:
         else if (i == iAmt || i == iDrive) { const float dr = v[(size_t)iDrive]; DryWet::put(gain, dbGain(dr), now); DryWet::put(wet, v[(size_t)iAmt] * 1.1f * dbGain(-dr * .55f), now); }
         else if (i == iBass) DryWet::put(bass, x * .45f, now);
         else if (i == iOut) DryWet::put(out, dbGain(x), now);
-        else if (i == iChar) {
-            if (now) mode = clampv((int)std::lround(x), 0, 2);
-            else if (swapT < 0 || swapT >= hold) { swapT = 0; fade.time(.0025, sr); fade.set(0); }
-        }
+        else if (i == iChar && now) { mode = was = clampv((int)std::lround(x), 0, 2); fade.stop(); }
     }
     void process(float* l, float* r, int n, const float*, const float*) override {
         sanitise(l, n); sanitise(r, n);
@@ -62,10 +60,8 @@ public:
     int latency() const override { return kLat; }
 private:
     void control() {
-        if (swapT >= 0) {
-            if (swapT >= hold) mode = clampv((int)std::lround(v[(size_t)iChar]), 0, 2);
-            if (swapT >= back) { fade.time(.004, sr); fade.set(1); swapT = -1; } else swapT += kCtl;
-        }
+        const int c = clampv((int)std::lround(v[(size_t)iChar]), 0, 2);
+        if (c != mode && !fade.running()) { was = mode; mode = c; fade.start(); }
         bool moved = dirty; moved |= glide(freq); moved |= glide(bf);
         if (moved) {
             hp.set(Svf::HP, freq.y, 0, 0, sr); hp2.set(Svf::HP, freq.y * 1.1f, 0, 0, sr);
@@ -74,16 +70,19 @@ private:
         for (auto* f : { &hp, &hp2, &lp, &bhp, &blp }) flush(*f);
     }
     void chunk(float* l, float* r, int n) {
-        float hl[kCtl], hr[kCtl], g[kCtl], sw[kCtl]; for (int k = 0; k < n; k++) { g[k] = ramp(gain); sw[k] = ramp(fade); }
+        float hl[kCtl], hr[kCtl], g[kCtl]; for (int k = 0; k < n; k++) g[k] = ramp(gain);
         float* hi[2] = { hl, hr }; float* io[2] = { l, r };
         std::copy(l, l + n, hl); std::copy(r, r + n, hr); hp.process(hl, hr, n);
+        float w[2][4 * kCtl];
+        for (int c = 0; c < 2; c++) { float u[2 * kCtl]; for (int k = 0; k < n; k++) hi[c][k] *= g[k]; up[c][0].up(hi[c], u, n); up[c][1].up(u, w[c], 2 * n); }
         const float* cv = tables().c[mode].data();
+        if (fade.running()) {                                          // old and new curve run side by side at the high rate
+            const float* ov = tables().c[was].data(); float o[2][4 * kCtl];
+            for (int c = 0; c < 2; c++) for (int k = 0; k < 4 * n; k++) { o[c][k] = shaped(ov, w[c][k]); w[c][k] = shaped(cv, w[c][k]); }
+            fade.mix(o[0], o[1], w[0], w[1], w[0], w[1], 4 * n);
+        } else for (int c = 0; c < 2; c++) for (int k = 0; k < 4 * n; k++) w[c][k] = shaped(cv, w[c][k]);
         for (int c = 0; c < 2; c++) {
-            float u[2 * kCtl], w[4 * kCtl]; for (int k = 0; k < n; k++) hi[c][k] *= g[k];
-            up[c][0].up(hi[c], u, n); up[c][1].up(u, w, 2 * n);
-            for (int k = 0; k < 4 * n; k++) w[k] = shaped(cv, w[k]);
-            down[c][1].down(w, u, 2 * n); for (int k = 0; k < 2 * n; k++) { const float y = u[k]; u[k] = pad[c]; pad[c] = y; } down[c][0].down(u, hi[c], n);
-            for (int k = 0; k < n; k++) hi[c][k] *= sw[k];
+            float u[2 * kCtl]; down[c][1].down(w[c], u, 2 * n); for (int k = 0; k < 2 * n; k++) { const float y = u[k]; u[k] = pad[c]; pad[c] = y; } down[c][0].down(u, hi[c], n);
         }
         hp2.process(hl, hr, n);
         float bl[kCtl], br[kCtl]; std::copy(l, l + n, bl); std::copy(r, r + n, br);
@@ -101,8 +100,8 @@ private:
         }
     }
     const int iFreq, iAmt, iDrive, iChar, iBass, iBf, iOut;
-    Smooth freq, bf, gain, wet, bass, out, fade; Svf hp, hp2, lp, bhp, blp; Oversampler up[2][2], down[2][2]; Delay delay[2]; float pad[2] = {};
-    double sr = 44100; int mode = 1, phase = 0, swapT = -1, hold = 0, back = 0; bool dirty = true;
+    Smooth freq, bf, gain, wet, bass, out; CrossFade fade; Svf hp, hp2, lp, bhp, blp; Oversampler up[2][2], down[2][2]; Delay delay[2]; float pad[2] = {};
+    double sr = 44100; int mode = 1, was = 1, phase = 0; bool dirty = true;
 };
 } // namespace
 std::unique_ptr<Effect> make_fx_exciter(const ModuleDef& d) { return std::make_unique<Exciter>(d); }

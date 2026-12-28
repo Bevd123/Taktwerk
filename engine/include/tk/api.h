@@ -43,6 +43,9 @@ struct Sample {                         // immutable once shared
     double sampleRate = 44100;
     float bpm = 0, bars = 0;            // loops only
     std::vector<float> ch[2];           // ch[1] empty = mono
+    // The untouched bytes of the imported file and its kind ("mp3", "m4a", "flac", "ogg", ...). Set them only if decoding them gives exactly ch;
+    // generated or edited audio must have none. The archive stores them instead of the audio. Not part of equality or sound.
+    std::shared_ptr<const std::vector<uint8_t>> file; std::string fileType;
     int frames() const { return (int)ch[0].size(); }
     const float* left() const { return ch[0].data(); }
     const float* right() const { return ch[1].empty() ? ch[0].data() : ch[1].data(); }

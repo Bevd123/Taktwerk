@@ -4,6 +4,14 @@
 
 namespace ui {
 inline constexpr const char* kAudioColour = "#6f9fa8";
+/** set by whoever hosts the transition assistant; empty: the built-in menu is shown */
+inline std::function<void(Session&, int64_t a, int64_t b)> openTransitionHook;
+/** colour of an audio clip curve */
+inline juce::Colour curveColour(const std::string& param) {
+    static const std::pair<const char*, juce::uint32> c[] = { { "gain", 0xfff4efea }, { "pitch", 0xffc58cf0 }, { "speed", 0xffff6f59 }, { "pan", 0xff9fd3d6 }, { "eqL", 0xffe8705f }, { "eqM", 0xfff0c065 }, { "eqH", 0xff8fdc75 }, { "filter", 0xff6fb4ff }, { "reso", 0xfff29ac4 } };
+    for (const auto& [id, v] : c) if (param == id) return juce::Colour(v); return juce::Colour(0xffefe9e4);
+}
+inline juce::Colour groupColour(const std::string& group) { uint32_t h = 2166136261u; for (const char ch : group) h = (h ^ (uint8_t)ch) * 16777619u; return juce::Colour::fromHSV((float)(h % 360) / 360.f, .55f, .95f, 1.f); }
 inline juce::Colour mix(juce::Colour a, float amount, juce::uint32 b) { return a.interpolatedWith(juce::Colour(b), amount); }
 
 struct PlaylistView::Canvas : juce::Component {
@@ -45,12 +53,12 @@ struct PlaylistView::Props : Panel {
     void set(ct::AudioProp, double); void askTempo();
 };
 struct PlaylistView::Shapes : Panel {
-    std::string autoId; double off, len; juce::ComboBox shape, period; juce::Slider lo, hi, phase, duty; Btn dice, ok; uint32_t seed = 1;
-    Shapes(PlaylistView&, const std::string&, double off, double len); void body(juce::Rectangle<int>) override; void paint(juce::Graphics&) override; bool stale() const override;
+    CurveRef ref; double off, len; juce::ComboBox shape, period; juce::Slider lo, hi, phase, duty; Btn dice, ok; uint32_t seed = 1;
+    Shapes(PlaylistView&, const CurveRef&, double off, double len); void body(juce::Rectangle<int>) override; void paint(juce::Graphics&) override; bool stale() const override;
     ct::Points points() const; void apply();
 };
 struct PlaylistView::Scale : Panel {
-    std::string autoId; juce::Slider lo, hi; Btn ok;
-    Scale(PlaylistView&, const std::string&); void body(juce::Rectangle<int>) override; void paint(juce::Graphics&) override; bool stale() const override; void apply();
+    CurveRef ref; juce::Slider lo, hi; Btn ok;
+    Scale(PlaylistView&, const CurveRef&); void body(juce::Rectangle<int>) override; void paint(juce::Graphics&) override; bool stale() const override; void apply();
 };
 } // namespace ui

@@ -1,5 +1,7 @@
 // Playlist drawing. Note previews, waveforms and labels are cached as images keyed by content and colour.
 #include "views/PlaylistParts.h"
+#include "views/BrowserSongs.h"
+#include "views/SampleEditor.h"
 #include <cmath>
 
 namespace ui {
@@ -18,15 +20,7 @@ void fadeCurve(juce::Path& path, int shape, float x0, float x1, float floor, flo
     const int n = shape == 1 ? juce::jlimit(2, 32, (int)std::abs(x1 - x0) / 4) : 1;
     for (int i = 0; i <= n; i++) { const float u = (float)i / (float)n, y = floor + (top - floor) * (float)ct::fadeGain(shape, out ? 1 - u : u); if (i == 0 && start) path.startNewSubPath(x0, y); else path.lineTo(x0 + (x1 - x0) * u, y); }
 }
-/** one column per unit of x: min/max of the frames under it, around the middle of height h */
-void waveColumns(juce::RectangleList<float>& out, const Peaks& p, double columns, int from, int to, float top, float h, float gain, bool reverse, float x0) {
-    const float m = top + h / 2, k = h / 2 * gain * .96f; const double per = p.frames / columns;
-    for (int i = from; i < to; i++) {
-        double a = i * per, b = std::max(a + 1, (i + 1) * per); if (reverse) { const double q = a; a = p.frames - b; b = p.frames - q; }
-        const auto [lo, hi] = p.range((int)std::max(0.0, a), (int)std::min((double)p.frames, std::ceil(b)));
-        const float y0 = m - std::min(h / 2, hi * k) - .4f, y1 = m - std::max(-h / 2, lo * k) + .4f; out.addWithoutMerging({ x0 + (float)i, y0, 1.f, y1 - y0 });
-    }
-}
+
 }
 
 juce::Image& PlaylistView::cached(const juce::String& key, int w, int h, const std::function<void(juce::Graphics&)>& draw) {
@@ -100,38 +94,66 @@ void PlaylistView::paintPattern(juce::Graphics& g, const PClip& c, juce::Rectang
 float PlaylistView::gainY(const PClip& c, juce::Rectangle<float> b) const { return b.getBottom() - juce::jlimit(0.f, 1.f, std::sqrt(c.gain / 4)) * b.getHeight(); }
 bool PlaylistView::fadeHandles(const PClip& c, juce::Rectangle<float> r) const { return r.getWidth() > 30 && r.getHeight() - kHead > 16 && (selection.count(c.uid) || hot.clip == c.uid || c.fadeIn > 0 || c.fadeOut > 0); }
 
+juce::String PlaylistView::shownParam(const PClip& c) const { if (c.type != PClip::Audio) return {}; const auto i = shownCurve.find(c.uid); return i == shownCurve.end() ? juce::String() : str(i->second); }
+juce::Rectangle<float> PlaylistView::chooserBox(const PClip& c) const {
+    if (c.type != PClip::Audio) return {}; const auto r = rectOf(c); if (r.getHeight() < 26 || r.getWidth() < 100) return {};
+    const auto param = shownParam(c).toStdString(); const auto* d = param.empty() ? nullptr : tk::clipParam(param);
+    const float w = std::min(90.f, juce::GlyphArrangement::getStringWidth(cond(11), d ? str(d->name) : juce::String("Kurve")) + 22);
+    const float right = std::min(r.getRight() - 1, (float)(canvas->getWidth() - kScroll)); if (right - w - 3 < std::max(r.getX(), (float)headW) + 30) return {};
+    return { right - w - 2, r.getY() + 2, w, kHead - 3 };
+}
+juce::Rectangle<float> PlaylistView::chooserRect(int64_t u) const {
+    const auto* c = ct::find(s.p(), u); const auto box = c ? chooserBox(*c) : juce::Rectangle<float>(); return box.isEmpty() ? box : box.translated((float)canvas->getX(), (float)canvas->getY());
+}
+
+/** a clip that stayed unwarped because its beat grid is doubtful says so, left of the curve chooser */
+juce::Rectangle<float> PlaylistView::checkBox(const PClip& c) const {
+    if (!openSampleEditorHook || !song::needsGridCheck(s.p(), c)) return {}; const auto r = rectOf(c); if (r.getHeight() < 26) return {};
+    const auto chooser = chooserBox(c); const float w = juce::GlyphArrangement::getStringWidth(cond(11), "Raster prüfen"_u) + 10, right = chooser.isEmpty() ? std::min(r.getRight() - 1, (float)(canvas->getWidth() - kScroll)) : chooser.getX() - 1;
+    if (right - w - 3 < std::max(r.getX(), (float)headW) + 20) return {};
+    return { right - w - 2, r.getY() + 2, w, kHead - 3 };
+}
+juce::Rectangle<float> PlaylistView::checkRect(int64_t u) const {
+    const auto* c = ct::find(s.p(), u); const auto box = c ? checkBox(*c) : juce::Rectangle<float>(); return box.isEmpty() ? box : box.translated((float)canvas->getX(), (float)canvas->getY());
+}
+
+/** the wave as it is heard: read through warping, tempo changes and speed curve, scaled by gain, gain curve and fades */
 void PlaylistView::paintAudio(juce::Graphics& g, const PClip& c, juce::Rectangle<float> b, Colour line, float alpha, float scale) {
     const auto sample = s.p().sample(c.sample);
     if (!sample || !sample->frames()) { text(g, "Audiodaten fehlen", b.getX() + 5, b.getCentreY(), b.getWidth() - 8, 11, kLight, scale); return; }
-    const auto vis = g.getClipBounds().toFloat(); const float x0 = std::max(b.getX(), vis.getX()), x1 = std::min(b.getRight(), vis.getRight()), nh = std::floor(b.getHeight() - 4);
-    const float LW = (float)(ct::audioTicks(s.p(), sample->seconds(), c) * px), x = b.getX() - (float)(c.off * px);
+    const auto vis = g.getClipBounds().toFloat(); const float x0 = std::max(b.getX(), vis.getX()), x1 = std::min(b.getRight(), vis.getRight()), nh = std::floor(b.getHeight() - 4), top = b.getY() + 2;
     if (nh >= 4 && x1 > x0) if (const auto peaks = s.peaks(c.sample)) {
-        g.setColour(line); const double columns = std::max(1.0, (double)LW * scale);
-        if (columns <= 2048) {
-            juce::String key; key.preallocateBytes(80); key << "a" << juce::String::toHexString((juce::int64)(juce::pointer_sized_int)peaks.get()) << "|" << juce::roundToInt(columns) << "|" << juce::roundToInt(nh * scale) << "|" << juce::roundToInt(c.gain * 1000) << (c.reverse ? "r" : "") << "|" << juce::String::toHexString((int)line.getARGB());
-            const int iw = (int)std::ceil(columns), ih = (int)std::ceil(nh * scale);
-            auto& im = cached(key, iw, ih, [&](juce::Graphics& q) { juce::RectangleList<float> l; waveColumns(l, *peaks, columns, 0, iw, 0, (float)ih, c.gain, c.reverse, 0); q.setColour(line); q.fillRectList(l); });
-            blit(g, im, x, b.getY() + 2, scale);
-        } else {
-            juce::RectangleList<float> l; const float left = std::floor(x0);
-            waveColumns(l, *peaks, LW, std::max(0, (int)(left - x)), std::min((int)std::ceil(LW), (int)std::ceil(x1 - x)), b.getY() + 2, nh, c.gain, c.reverse, x); g.fillRectList(l);
+        const tk::ClipTime src(s.p(), c, *tempoMap); const double sr = sample->sampleRate, frames = peaks->frames, step = 1.0 / (px * scale);   // ticks per device pixel
+        const int from = std::max(0, (int)std::floor((x0 - b.getX()) * scale)), to = std::min((int)std::ceil((float)(c.d * px) * scale), (int)std::ceil((x1 - b.getX()) * scale));
+        const bool shaped = c.fadeIn > 0 || c.fadeOut > 0 || tk::clipEnv(c, "gain"); const auto* song = c.reverse ? nullptr : ct::songOf(s.p(), c);
+        const float mid = top + nh / 2, half = nh / 2; juce::RectangleList<float> wave, bars, beats; double at = src.source(from * step);
+        const double bpb = song ? std::max(1, song->beatsPerBar) : 4; const bool fine = px * tk::kPPQ >= 14; double beat = song ? tk::beatAt(*song, at) : 0;
+        for (int i = from; i < to; i++) {
+            const double next = src.source((i + 1) * step); const float x = b.getX() + (float)i / scale, w = 1 / scale;
+            double f0 = at * sr, f1 = next * sr; if (f1 < f0) std::swap(f0, f1); f1 = std::max(f1, f0 + 1); if (c.reverse) { const double q = f0; f0 = frames - f1; f1 = frames - q; }
+            if (f1 > 0 && f0 < frames) {
+                const auto [lo, hi] = peaks->range((int)std::max(0.0, f0), (int)std::min(frames, std::ceil(f1))); const float k = half * .96f * c.gain * (shaped ? (float)ct::envelopeAt(c, (i + .5) * step) : 1.f);
+                const float y0 = mid - std::min(half, hi * k) - .4f, y1 = mid - std::max(-half, lo * k) + .4f; wave.addWithoutMerging({ x, y0, w, y1 - y0 });
+            }
+            if (song) {
+                const double after = tk::beatAt(*song, next), n = std::ceil(beat - 1e-4);
+                if (n < after - 1e-4) { if (std::fmod(std::fmod(n, bpb) + bpb, bpb) < .5) bars.addWithoutMerging({ x, b.getY(), w, b.getHeight() }); else if (fine) beats.addWithoutMerging({ x, b.getBottom() - 6, w, 6.f }); }
+                beat = after;
+            }
+            at = next;
         }
+        g.setColour(line); g.fillRectList(wave);
+        if (song) { g.setColour(kLight.withAlpha(.34f * alpha)); g.fillRectList(bars); g.setColour(kLight.withAlpha(.5f * alpha)); g.fillRectList(beats); }
     }
-    // fades and gain: the envelope that is heard, drawn over the wave
+    // the envelope of fades and gain, drawn over the wave
     const float fi = (float)(c.fadeIn * px), fo = (float)(c.fadeOut * px), by = b.getY(), yb = b.getBottom(), R = b.getRight(), gy = gainY(c, b);
     const bool emph = selection.count(c.uid) || hot.clip == c.uid;
-    if (fi > 1 || fo > 1) {
-        juce::Path shade;
-        if (fi > 1) { shade.startNewSubPath(b.getX() + fi, by); shade.lineTo(b.getX(), by); fadeCurve(shade, c.fadeShape, b.getX(), b.getX() + fi, yb, gy, false, false); shade.closeSubPath(); }
-        if (fo > 1) { shade.startNewSubPath(R, by); shade.lineTo(R - fo, by); fadeCurve(shade, c.fadeShape, R - fo, R, yb, gy, true, false); shade.closeSubPath(); }
-        g.setColour(juce::Colour(0x8c0e0c0f).withMultipliedAlpha(alpha)); g.fillPath(shade);
-    }
     if (b.getHeight() > 8 && (emph || fi > 1 || fo > 1 || std::abs(c.gain - 1) > .001f)) {
         g.setColour(kLight.withAlpha((emph ? .95f : .7f) * alpha));
         const float a = b.getX() + fi, z = R - fo;
         juce::Path env; if (fi > .5f) fadeCurve(env, c.fadeShape, b.getX(), a, yb, gy, false, true); if (fo > .5f) fadeCurve(env, c.fadeShape, z, R, yb, gy, true, true);
         g.strokePath(env, juce::PathStrokeType(1.3f));
-        g.fillRect(a, gy - .6f, std::max(0.f, z - a), 1.2f);
+        if (shownParam(c).isEmpty()) g.fillRect(a, gy - .6f, std::max(0.f, z - a), 1.2f);
     }
     if (fadeHandles(c, rectOf(c))) {
         g.setColour(kLight.withAlpha(alpha));
@@ -139,30 +161,34 @@ void PlaylistView::paintAudio(juce::Graphics& g, const PClip& c, juce::Rectangle
     }
 }
 
-void PlaylistView::paintAuto(juce::Graphics& g, const PClip& c, juce::Rectangle<float> r, Colour fill, Colour line, Colour body, float alpha) {
-    if (c.ref < 0 || c.ref >= (int)s.p().autos.size()) return; const auto& a = s.p().autos[(size_t)c.ref]; const auto [y0, y1] = autoY(r); if (y1 - y0 < 6 || a.pts.empty()) return;
-    const auto vis = g.getClipBounds().toFloat(); const double off = c.off, ta = off + (std::max(r.getX(), vis.getX() - 2) - r.getX()) / px, tb = std::min(off + c.d, off + (std::min(r.getRight(), vis.getRight() + 2) - r.getX()) / px);
+void PlaylistView::paintCurve(juce::Graphics& g, const ct::Points& pts, double off, const PClip& c, juce::Rectangle<float> r, const Colour* fill, Colour line, Colour body, float alpha, bool points) {
+    const auto [y0, y1] = autoY(r); if (y1 - y0 < 6 || pts.empty()) return;
+    const auto vis = g.getClipBounds().toFloat(); const double ta = off + (std::max(r.getX(), vis.getX() - 2) - r.getX()) / px, tb = std::min(off + c.d, off + (std::min(r.getRight(), vis.getRight() + 2) - r.getX()) / px);
     if (tb <= ta) return;
     auto X_ = [&](double t) { return r.getX() + (float)((t - off) * px); }; auto Y_ = [&, lo = y1, hi = y0](double v) { return lo - (float)v * (lo - hi); };
-    juce::Path path; path.startNewSubPath(X_(ta), Y_(ct::curveValue(a.pts, ta)));
-    auto it = std::upper_bound(a.pts.begin(), a.pts.end(), ta, [](double t, const tk::PAutoPoint& p) { return t < p.t; }); size_t i = it == a.pts.begin() ? 0 : (size_t)(it - a.pts.begin()) - 1;
-    for (; i + 1 < a.pts.size() && a.pts[i].t < tb; i++) {
-        const auto &p = a.pts[i], &q = a.pts[i + 1]; if (q.t < ta) continue;
+    juce::Path path; path.startNewSubPath(X_(ta), Y_(ct::curveValue(pts, ta)));
+    auto it = std::upper_bound(pts.begin(), pts.end(), ta, [](double t, const tk::PAutoPoint& p) { return t < p.t; }); size_t i = it == pts.begin() ? 0 : (size_t)(it - pts.begin()) - 1;
+    for (; i + 1 < pts.size() && pts[i].t < tb; i++) {
+        const auto &p = pts[i], &q = pts[i + 1]; if (q.t < ta) continue;
         if (p.hold) { path.lineTo(X_(std::min(tb, q.t)), Y_(p.v)); if (q.t <= tb) path.lineTo(X_(q.t), Y_(q.v)); continue; }
-        if (p.c == 0 && !p.smooth) { const double t = std::min(tb, q.t); path.lineTo(X_(t), Y_(ct::curveValue(a.pts, t))); if (q.t <= tb) path.lineTo(X_(q.t), Y_(q.v)); continue; }
+        if (p.c == 0 && !p.smooth) { const double t = std::min(tb, q.t); path.lineTo(X_(t), Y_(ct::curveValue(pts, t))); if (q.t <= tb) path.lineTo(X_(q.t), Y_(q.v)); continue; }
         const double t0 = std::max(ta, p.t), t1 = std::min(tb, q.t); const int n = juce::jlimit(2, 400, (int)std::ceil((t1 - t0) * px / 3));
         for (int k = 1; k <= n; k++) { const double t = t0 + (t1 - t0) * k / n; path.lineTo(X_(t), Y_(ct::segValue(p, q, (t - p.t) / (q.t - p.t)))); }
     }
-    path.lineTo(X_(tb), Y_(ct::curveValue(a.pts, tb)));
-    juce::Path area = path; area.lineTo(X_(tb), r.getBottom()); area.lineTo(X_(ta), r.getBottom()); area.closeSubPath();
-    g.setColour(fill.withAlpha(.55f * alpha)); g.fillPath(area); g.setColour(line.withMultipliedAlpha(alpha)); g.strokePath(path, juce::PathStrokeType(1.6f));
-    if (r.getHeight() < 30 || !((double)a.pts.size() * 9 < r.getWidth() || hot.clip == c.uid)) return;
-    for (size_t k = 0; k < a.pts.size(); k++) {
-        const auto& q = a.pts[k]; if (q.t < off || q.t > off + c.d) continue; const float x = X_(q.t); if (x < vis.getX() - 7 || x > vis.getRight() + 7) continue;
+    path.lineTo(X_(tb), Y_(ct::curveValue(pts, tb)));
+    if (fill) { juce::Path area = path; area.lineTo(X_(tb), r.getBottom()); area.lineTo(X_(ta), r.getBottom()); area.closeSubPath(); g.setColour(fill->withAlpha(.55f * alpha)); g.fillPath(area); }
+    g.setColour(line.withMultipliedAlpha(alpha)); g.strokePath(path, juce::PathStrokeType(1.6f));
+    if (!points || r.getHeight() < 30 || !((double)pts.size() * 9 < r.getWidth() || hot.clip == c.uid)) return;
+    for (size_t k = 0; k < pts.size(); k++) {
+        const auto& q = pts[k]; if (q.t < off || q.t > off + c.d) continue; const float x = X_(q.t); if (x < vis.getX() - 7 || x > vis.getRight() + 7) continue;
         const bool here = hot.clip == c.uid && hot.index == (int)k;
-        if (k + 1 < a.pts.size()) { const auto& n = a.pts[k + 1]; const double mt = (q.t + n.t) / 2; if (!q.hold && (n.t - q.t) * px > 26 && std::abs(n.v - q.v) > .02f && mt < off + c.d) { const juce::Rectangle<float> m(X_(mt) - 3, Y_(ct::segValue(q, n, .5)) - 3, 6, 6); g.setColour((here && hot.part == Hit::Mid ? kLight : body).withMultipliedAlpha(alpha)); g.fillEllipse(m); g.setColour(line.withMultipliedAlpha(alpha)); g.drawEllipse(m, 1.2f); } }
+        if (k + 1 < pts.size()) { const auto& n = pts[k + 1]; const double mt = (q.t + n.t) / 2; if (!q.hold && (n.t - q.t) * px > 26 && std::abs(n.v - q.v) > .02f && mt < off + c.d) { const juce::Rectangle<float> m(X_(mt) - 3, Y_(ct::segValue(q, n, .5)) - 3, 6, 6); g.setColour((here && hot.part == Hit::Mid ? kLight : body).withMultipliedAlpha(alpha)); g.fillEllipse(m); g.setColour(line.withMultipliedAlpha(alpha)); g.drawEllipse(m, 1.2f); } }
         const float R = here && hot.part == Hit::Point ? 5.f : 3.6f; g.setColour((here && hot.part == Hit::Point ? juce::Colours::white : line).withMultipliedAlpha(alpha)); g.fillEllipse(x - R, Y_(q.v) - R, 2 * R, 2 * R);
     }
+}
+
+void PlaylistView::paintAuto(juce::Graphics& g, const PClip& c, juce::Rectangle<float> r, Colour fill, Colour line, Colour body, float alpha) {
+    if (c.ref >= 0 && c.ref < (int)s.p().autos.size()) paintCurve(g, s.p().autos[(size_t)c.ref].pts, c.off, c, r, &fill, line, body, alpha, true);
 }
 
 /** clips that lie fully inside the canvas are composed once and then copied; identical clips share the picture */
@@ -172,9 +198,16 @@ void PlaylistView::paintClip(juce::Graphics& g, const PClip& c, bool quiet, floa
     uint64_t h = 1469598103934665603ULL; auto add = [&](double v) { h = mixHash(h, v); };
     add((int)c.type); add(c.ref); add(w * scale); add(r.getHeight() * scale); add(c.off * px); add(px); add(scale); add(c.mute); add(quiet); add(selection.count(c.uid) > 0); add(colourOf(c).getARGB()); add((double)nameOf(c).hashCode64());
     if (hot.clip == c.uid) { add((int)hot.part + 1); add(hot.index); }
+    add((double)juce::String(c.group).hashCode64());
+    auto points = [&](const ct::Points& l) { for (const auto& q : l) { add(q.t); add(q.v); add(q.c); add(q.hold); add(q.smooth); } };
+    if (c.type == PClip::Audio) {
+        add((double)shownParam(c).hashCode64()); add(c.warp); add(!checkBox(c).isEmpty()); for (const auto& e : c.env) { add((double)juce::String(e.param).hashCode64()); points(e.pts); }
+        if (const auto* q = ct::songOf(s.p(), c)) { add(q->bpm); add(q->first); add(q->beatsPerBar); for (const auto& m : q->marks) { add(m.sec); add(m.beat); } }
+        if (!tempoMap->constant() && !c.warp) for (const double k : { 0.0, c.d / 3, c.d * 2 / 3, c.d }) add(tempoMap->seconds(c.t + k));
+    }
     if (c.type == PClip::Pattern) { if (c.ref >= 0 && c.ref < (int)s.p().patterns.size()) add((double)patInfo(c.ref).hash); }
     else if (c.type == PClip::Audio) { const auto peaks = s.peaks(c.sample); add((double)(juce::pointer_sized_int)peaks.get()); add(s.p().tempo); add(c.gain); add(c.fadeIn); add(c.fadeOut); add(c.pitch); add(c.rate); add(c.stretch); add(c.reverse); add(c.fadeShape); }
-    else if (c.ref >= 0 && c.ref < (int)s.p().autos.size()) { for (const auto& q : s.p().autos[(size_t)c.ref].pts) { add(q.t); add(q.v); add(q.c); add(q.hold); add(q.smooth); } }
+    else if (c.ref >= 0 && c.ref < (int)s.p().autos.size()) points(s.p().autos[(size_t)c.ref].pts);
     auto it = composed.find(h);
     if (it == composed.end()) {
         if (composedPixels > 6u << 20 || composed.size() > 4000) { composed.clear(); composedPixels = 0; }
@@ -194,7 +227,12 @@ void PlaylistView::drawClip(juce::Graphics& g, const PClip& c, bool quiet, float
     g.setColour(bodyC.withAlpha(alpha)); g.fillRect(all);
     if (r.getWidth() >= 5) {
         if (c.type == PClip::Pattern) paintPattern(g, c, body, line.withAlpha(alpha), scale);
-        else if (c.type == PClip::Audio) paintAudio(g, c, body, line.withAlpha(alpha), alpha, scale);
+        else if (c.type == PClip::Audio) {
+            paintAudio(g, c, body, line.withAlpha(alpha), alpha, scale);
+            const auto shown = shownParam(c).toStdString();
+            for (const auto& e : c.env) if (e.param != shown && !tk::isRecord(e)) paintCurve(g, e.pts, 0, c, r, nullptr, curveColour(e.param).withAlpha(.45f), bodyC, alpha, false);
+            if (!shown.empty()) if (const auto* e = tk::clipEnv(c, shown)) paintCurve(g, e->pts, 0, c, r, nullptr, curveColour(shown), bodyC, alpha, true);
+        }
         else paintAuto(g, c, r, mix(col, .42f, 0xff1c1a1d), line, bodyC, alpha);
     }
     if (hh > 0) {
@@ -204,8 +242,17 @@ void PlaylistView::drawClip(juce::Graphics& g, const PClip& c, bool quiet, float
         if (r.getWidth() > 46) { juce::Path t; t.addTriangle(lx, r.getY() + 5.5f, lx + 7, r.getY() + 5.5f, lx + 3.5f, r.getY() + 10); g.setColour(tc); g.fillPath(t); lx += 11; }
         auto name = nameOf(c);
         if (c.type == PClip::Audio) { if (c.reverse) name << " \xe2\x97\x82"_u; if (c.stretch) name << " \xe2\x86\x94 "_u << juce::String(c.rate * 100, 1).replaceCharacter('.', ',') << " %"; if (c.pitch != 0) name << " " << (c.pitch > 0 ? "+" : "") << juce::String(c.pitch, 2).trimCharactersAtEnd("0").trimCharactersAtEnd(".") << " HT"; }
-        text(g, name, lx, r.getY() + 7.5f, r.getX() + w - lx - 3, 11.5f, tc, scale);
+        const auto box = chooserBox(c);
+        const auto note = checkBox(c);
+        text(g, name, lx, r.getY() + 7.5f, (!note.isEmpty() ? note.getX() : box.isEmpty() ? r.getX() + w : box.getX()) - lx - 3, 11.5f, tc, scale);
+        if (!note.isEmpty()) { g.setColour(col::warn.withAlpha(alpha)); g.fillRoundedRectangle(note, 3); text(g, "Raster prüfen"_u, note.getX() + 5, note.getCentreY(), note.getWidth() - 6, 11, juce::Colour(0xff2b2210).withAlpha(alpha), scale); }
+        if (!box.isEmpty()) {
+            const CurveRef ref { {}, c.uid, shownParam(c).toStdString() }; g.setColour(juce::Colour(0xff1c1a1d).withAlpha(.8f * alpha)); g.fillRoundedRectangle(box, 3);
+            text(g, ref.param.empty() ? juce::String("Kurve") : curveName(ref), box.getX() + 5, box.getCentreY(), box.getWidth() - 14, 11, (ref.param.empty() ? juce::Colour(0xffb9b0b4) : curveColour(ref.param)).withAlpha(alpha), scale);
+            juce::Path down; const float tx = box.getRight() - 10, ty = box.getCentreY() - 2; down.addTriangle(tx, ty, tx + 6, ty, tx + 3, ty + 4); g.setColour(juce::Colour(0xffb9b0b4).withAlpha(alpha)); g.fillPath(down);
+        }
     }
+    if (!c.group.empty()) { g.setColour(groupColour(c.group).withAlpha(alpha)); g.fillRect(r.getX(), r.getBottom() - 4, w, 3.f); }
     if (c.mute) {
         juce::Graphics::ScopedSaveState save(g); g.reduceClipRegion(all.getSmallestIntegerContainer()); g.setColour(juce::Colour(0x800e0c0f));
         const float from = std::max((float)headW, r.getX()) - r.getHeight(); for (float x = from - std::fmod(from - r.getX(), 9.f); x < std::min(W, r.getX() + w); x += 9) g.drawLine(x, r.getBottom(), x + r.getHeight(), r.getY(), 1.5f);
@@ -324,6 +371,9 @@ void PlaylistView::paintOver(juce::Graphics& g) {
     };
     if (dropGhost) box(*dropGhost); else if (ghost && !act) box(*ghost);
     if (marquee) { g.setColour(juce::Colour(0x1aefe9e4)); g.fillRect(*marquee); g.setColour(col::ink); const float d[] = { 4, 3 }; const auto r = *marquee; for (const auto& l : { juce::Line<float>(r.getTopLeft(), r.getTopRight()), juce::Line<float>(r.getTopRight(), r.getBottomRight()), juce::Line<float>(r.getBottomRight(), r.getBottomLeft()), juce::Line<float>(r.getBottomLeft(), r.getTopLeft()) }) g.drawDashedLine(l, d, 2, 1); }
+    if (range) if (const auto* c = ct::find(s.p(), range->clip)) {
+        const auto r = rectOf(*c); const juce::Rectangle<float> sel(X(range->from), r.getY(), (float)((range->to - range->from) * px), r.getHeight()); g.setColour(col::acc.withAlpha(.24f)); g.fillRect(sel); g.setColour(col::acc); g.fillRect(sel.getX(), sel.getY(), 1.5f, sel.getHeight()); g.fillRect(sel.getRight() - 1.5f, sel.getY(), 1.5f, sel.getHeight());
+    }
     if (cutLine) { g.setColour(col::acc); g.fillRect(std::round(X(cutLine->t)) - .25f, Y(std::min(cutLine->a, cutLine->b)), 1.5f, Y(std::max(cutLine->a, cutLine->b) + 1) - Y(std::min(cutLine->a, cutLine->b))); }
 }
 } // namespace ui

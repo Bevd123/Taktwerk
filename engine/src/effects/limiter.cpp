@@ -50,7 +50,7 @@ private:
     }
     const int iGain, iCeil, iRel;
     double sr = 44100, sum = 0, env = 1, relK = 0; int N = 8, pos = 0, qh = 0, qn = 0; int64_t t = 0;
-    std::vector<float> bl, br, bc, avg; std::vector<double> qv; std::vector<int64_t> qt; Glide gain, ceil; std::atomic<float> gr { 0 };
+    std::vector<float> bl, br, bc, avg; std::vector<double> qv; std::vector<int64_t> qt; DynGlide gain, ceil; std::atomic<float> gr { 0 };
 };
 }
 std::unique_ptr<Effect> make_fx_limiter(const ModuleDef& d) { return std::make_unique<Limiter>(d); }

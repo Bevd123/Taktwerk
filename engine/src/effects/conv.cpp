@@ -90,13 +90,13 @@ void convIr(const IrSpec& q, const Sample* smp, double sr, std::vector<float>& l
 }
 
 class Conv final : public Effect {
-    const int iIr = p("ir"), iLen = p("len"), iRev = p("rev"), iPre = p("pre"), iLc = p("lc"), iHc = p("hc"), iMix = p("mix"), iOut = p("out");
-    ConvSlot conv; ConvFront front; DryWet mix; Glide gain; SamplePtr sample; double sr = 44100; int dataSerial = 0; bool started = false, settled = false, ready = false;
+    const int iIr = p("ir"), iLen = p("len"), iRev = p("rev"), iPre = p("pre"), iLc = p("lc"), iHc = p("hc"), iMix = p("mix"), iOut = p("out"), iFreeze = p("freeze");
+    ConvSlot conv; InputHold hold; ConvFront front; DryWet mix; Glide gain; SamplePtr sample; double sr = 44100; int dataSerial = 0; bool started = false, settled = false, ready = false;
     IrSpec spec() const { return { { v[(size_t)iIr], v[(size_t)iLen], v[(size_t)iRev], (float)dataSerial } }; }
     void apply(int i, bool now) {
         const float x = v[(size_t)i];
         if (i == iPre) front.setPre(x, now); else if (i == iLc) front.setLowCut(x, now); else if (i == iHc) front.setHighCut(x, now);
-        else if (i == iMix) mix.lin(x, now); else if (i == iOut) gain.set(dbGain(x), now);
+        else if (i == iMix) mix.lin(x, now); else if (i == iOut) gain.set(dbGain(x), now); else if (i == iFreeze) hold.set(x, now);
     }
     void makeBuilder() {
         conv.setBuilder([s = sample, rate = sr](const IrSpec& q, std::vector<float>& l, std::vector<float>& r) { convIr(q, s.get(), rate, l, r); });
@@ -105,7 +105,7 @@ public:
     using Effect::Effect;
     void prepare(double rate) override {
         sr = rate; front.prepare(sr); mix.prepare(sr); gain.time(.012, sr); for (int i = 0; i < (int)v.size(); i++) apply(i, true);
-        makeBuilder(); conv.prepare(sr); conv.buildNow(spec()); started = settled = false; ready = true;
+        makeBuilder(); conv.prepare(sr, 12.1); conv.setSwitches(1u << 0 | 1u << 2 | 1u << 3); hold.prepare(sr); hold.set(v[(size_t)iFreeze], true); conv.buildNow(spec()); started = settled = false; ready = true;
     }
     void setData(std::string_view json, const SampleBank& bank) override {
         const auto j = nlohmann::json::parse(json, nullptr, false);
@@ -123,11 +123,11 @@ public:
         // without settle() the parameters loaded before the first block are built here
         if (!started && !settled && !conv.matches(spec())) conv.buildNow(spec()); else conv.request(spec());
         started = true;
-        float wl[kMaxBlock], wr[kMaxBlock]; front.process(l, r, wl, wr, n); conv.process(wl, wr, wl, wr, n);
+        float wl[kMaxBlock], wr[kMaxBlock]; front.process(l, r, wl, wr, n); hold.process(wl, wr, n); conv.process(wl, wr, wl, wr, n);
         for (int i = 0; i < n; i++) { const float g = (float)gain.next(); wl[i] *= g; wr[i] *= g; }
         mix.process(l, r, wl, wr, n);
     }
-    double tail() const override { return conv.irLength() / sr + v[(size_t)iPre] + .05; }
+    double tail() const override { return hold.held() ? 1e9 : conv.irLength() / sr + v[(size_t)iPre] + .05; }
 };
 }
 std::unique_ptr<Effect> make_fx_conv(const ModuleDef& d) { return std::make_unique<Conv>(d); }

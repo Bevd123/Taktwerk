@@ -27,110 +27,162 @@ const SplitFft& fftFor(int n) { static const SplitFft a(128), b(2048), c(16384);
 void mac(float* __restrict yr, float* __restrict yi, const float* __restrict xr, const float* __restrict xi, const float* __restrict hr, const float* __restrict hi, int n) {
     for (int i = 0; i < n; i++) { yr[i] += xr[i] * hr[i] - xi[i] * hi[i]; yi[i] += xr[i] * hi[i] + xi[i] * hr[i]; }
 }
+
+constexpr int kBlockB = Convolver::kBlock, kSizes[3] = { 64, 1024, 8192 }, kFrom[4] = { 64, 2048, 16384, 1 << 30 };
+constexpr int kFftCost = 8;                                             // one FFT costs about as much as 8 spectrum products
+
+/** transforms work = L + iR and separates the two real spectra into s: [Lre Lim Rre Rim][bins] */
+void split(const SplitFft& fft, int N, float* zr, float* zi, float* s) {
+    const int bins = N / 2 + 1; fft.forward(zr, zi);
+    for (int k = 0; k < bins; k++) {
+        const int a = fft.rev[(size_t)k], b = fft.rev[(size_t)((N - k) & (N - 1))];
+        s[k] = .5f * (zr[a] + zr[b]); s[bins + k] = .5f * (zi[a] - zi[b]); s[2 * bins + k] = .5f * (zi[a] + zi[b]); s[3 * bins + k] = .5f * (zr[b] - zr[a]);
+    }
+}
+int partitions(int length, int stage) { return std::max(0, std::min(length, kFrom[stage + 1]) - kFrom[stage] + kSizes[stage] - 1) / kSizes[stage]; }
 } // namespace
 
-/** partitions [offset, offset + count * B) of the IR; offset is B (computed at once) or 2 B (computed during the next block) */
-struct Convolver::Stage {
-    const int B, N, bins, count; const bool later; const SplitFft& fft;
-    std::vector<float> H, X, Y, work[2], in[2], out[2][2];             // spectra: [partition][Lre Lim Rre Rim][bins]
-    int filled = 0, newest = 0, playing = 0, done = 0, tasks = 0;
-    static constexpr int kFftCost = 8;                                  // one FFT costs about as much as 8 spectrum products
+/** input side: the last samples and their spectra, shared by all impulse responses that run on the same signal */
+struct Convolver::History {
+    struct Stage {
+        int B = 0, N = 0, bins = 0, cap = 0, filled = 0, newest = 0; bool transformed = true;
+        std::vector<float> X, work[2], in[2];
+        float* spectrum(int age) { return X.data() + (size_t)(4 * bins) * (size_t)((newest - age + cap) % cap); }
+        void transform() { newest = (newest + 1) % cap; split(fftFor(N), N, work[0].data(), work[1].data(), spectrum(0)); transformed = true; }
+    };
+    float hist[2][2 * kBlockB] = {}; int fill = 0, stages = 0; Stage s[3];
+    explicit History(int length) {
+        for (; stages < 3 && length > kFrom[stages]; stages++) {
+            Stage& x = s[stages]; x.B = kSizes[stages]; x.N = 2 * x.B; x.bins = x.B + 1; x.cap = partitions(length, stages);
+            x.X.assign((size_t)(4 * x.bins) * (size_t)x.cap, 0.f); for (auto& v : x.work) v.assign((size_t)x.N, 0.f); for (auto& v : x.in) v.assign((size_t)x.N, 0.f);
+        }
+    }
+    void reset() {
+        fill = 0; for (auto& h : hist) std::fill(h, h + 2 * kBlockB, 0.f);
+        for (int i = 0; i < stages; i++) { Stage& x = s[i]; std::fill(x.X.begin(), x.X.end(), 0.f); for (auto& v : x.work) std::fill(v.begin(), v.end(), 0.f); for (auto& v : x.in) std::fill(v.begin(), v.end(), 0.f); x.filled = x.newest = 0; x.transformed = true; }
+    }
+};
 
-    Stage(const float* irL, const float* irR, int length, int block, bool spread) : B(block), N(2 * block), bins(block + 1), count((length + block - 1) / block), later(spread), fft(fftFor(2 * block)) {
-        const size_t spec = (size_t)(4 * bins); H.assign(spec * (size_t)count, 0); X = H; Y.assign(spec, 0);
-        for (auto& w : work) w.assign((size_t)N, 0); for (auto& v : in) v.assign((size_t)N, 0); for (auto& a : out) for (auto& v : a) v.assign((size_t)B, 0);
-        const float k = 1.f / (float)N;                                 // the inverse FFT scaling is folded into H
-        for (int p = 0; p < count; p++) {
-            const int a = p * B, m = std::min(B, length - a);
-            for (auto& w : work) std::fill(w.begin(), w.end(), 0.f);
-            for (int i = 0; i < m; i++) { work[0][(size_t)i] = irL[a + i] * k; work[1][(size_t)i] = irR[a + i] * k; }
-            split(H.data() + spec * (size_t)p);
+/** impulse response side: spectra of its partitions and the output they are producing */
+struct Convolver::Kernel {
+    struct Stage {
+        int count = 0, done = 0, tasks = 0, playing = 0; bool busy = false, sounding = false;
+        std::vector<float> H, Y, work[2], out[2][2];                    // spectra: [partition][Lre Lim Rre Rim][bins]
+    };
+    float head[2][kBlockB] = {}; int len = 0, stages = 0; Stage s[3]; IrSpec spec;
+
+    Kernel(const float* irL, const float* irR, int length, int maxStages) : len(std::max(0, length)) {
+        for (int i = 0; i < std::min(len, kBlockB); i++) { head[0][i] = irL[i]; head[1][i] = irR[i]; }
+        for (; stages < maxStages && len > kFrom[stages]; stages++) {
+            Stage& x = s[stages]; const int B = kSizes[stages], N = 2 * B, bins = B + 1, from = kFrom[stages]; x.count = partitions(len, stages);
+            const size_t spec_ = (size_t)(4 * bins); x.H.assign(spec_ * (size_t)x.count, 0.f); x.Y.assign(spec_, 0.f);
+            for (auto& w : x.work) w.assign((size_t)N, 0.f); for (auto& a : x.out) for (auto& v : a) v.assign((size_t)B, 0.f);
+            const float k = 1.f / (float)N;                             // the inverse FFT scaling is folded into H
+            for (int p = 0; p < x.count; p++) {
+                const int a = from + p * B, m = std::min(B, std::min(len, kFrom[stages + 1]) - a);
+                for (auto& w : x.work) std::fill(w.begin(), w.end(), 0.f);
+                for (int i = 0; i < m; i++) { x.work[0][(size_t)i] = irL[a + i] * k; x.work[1][(size_t)i] = irR[a + i] * k; }
+                split(fftFor(N), N, x.work[0].data(), x.work[1].data(), x.H.data() + spec_ * (size_t)p);
+            }
         }
-        reset();
     }
-    void reset() { std::fill(X.begin(), X.end(), 0.f); std::fill(Y.begin(), Y.end(), 0.f); for (auto& v : work) std::fill(v.begin(), v.end(), 0.f); for (auto& v : in) std::fill(v.begin(), v.end(), 0.f); for (auto& a : out) for (auto& v : a) std::fill(v.begin(), v.end(), 0.f); filled = newest = playing = done = tasks = 0; }
-    /** transforms work = L + iR and separates the two real spectra */
-    void split(float* s) {
-        float *zr = work[0].data(), *zi = work[1].data(); fft.forward(zr, zi);
-        for (int k = 0; k < bins; k++) {
-            const int a = fft.rev[(size_t)k], b = fft.rev[(size_t)((N - k) & (N - 1))];
-            s[k] = .5f * (zr[a] + zr[b]); s[bins + k] = .5f * (zi[a] - zi[b]); s[2 * bins + k] = .5f * (zi[a] + zi[b]); s[3 * bins + k] = .5f * (zr[b] - zr[a]);
+    /** every stage has delivered output */
+    bool ready() const { for (int i = 0; i < stages; i++) if (!s[i].sounding) return false; return true; }
+    /** forgets all output and progress (not the response itself) */
+    void reset() {
+        for (int i = 0; i < stages; i++) { Stage& x = s[i]; std::fill(x.Y.begin(), x.Y.end(), 0.f); for (auto& a : x.out) for (auto& v : a) std::fill(v.begin(), v.end(), 0.f); x.done = x.tasks = x.playing = 0; x.busy = x.sounding = false; }
+    }
+    void begin(int i) { Stage& x = s[i]; std::fill(x.Y.begin(), x.Y.end(), 0.f); x.done = kFftCost; x.tasks = 0; x.busy = true; }
+    /** spectrum products, then the inverse FFT, until `target` cost units of the block are done */
+    void run(int i, History::Stage& in, int target) {
+        Stage& x = s[i];
+        while (x.tasks <= x.count && x.done < target) {
+            if (x.tasks < x.count) {
+                const float* h = x.H.data() + (size_t)(4 * in.bins) * (size_t)x.tasks; const float* v = in.spectrum(x.tasks);
+                for (int c = 0; c < 2; c++) { const int o = 2 * c * in.bins; mac(x.Y.data() + o, x.Y.data() + o + in.bins, v + o, v + o + in.bins, h + o, h + o + in.bins, in.bins); }
+                x.done++;
+            } else { inverse(i, in.B, in.N, in.bins); x.done += kFftCost; }
+            x.tasks++;
         }
     }
-    void forwardTask() { newest = (newest + 1) % count; split(X.data() + (size_t)(4 * bins) * (size_t)newest); std::fill(Y.begin(), Y.end(), 0.f); }
-    void macTask(int p) {
-        const size_t spec = (size_t)(4 * bins); const float* h = H.data() + spec * (size_t)p; const float* x = X.data() + spec * (size_t)((newest - p + count) % count);
-        for (int c = 0; c < 2; c++) { const int o = 2 * c * bins; mac(Y.data() + o, Y.data() + o + bins, x + o, x + o + bins, h + o, h + o + bins, bins); }
-    }
-    void inverseTask() {
-        float *zr = work[0].data(), *zi = work[1].data(); const float *lr = Y.data(), *li = lr + bins, *rr = li + bins, *ri = rr + bins;
+    void inverse(int i, int B, int N, int bins) {
+        Stage& x = s[i]; const SplitFft& fft = fftFor(N);
+        float *zr = x.work[0].data(), *zi = x.work[1].data(); const float *lr = x.Y.data(), *li = lr + bins, *rr = li + bins, *ri = rr + bins;
         for (int k = 0; k < bins; k++) {
             const int a = fft.rev[(size_t)k], b = fft.rev[(size_t)((N - k) & (N - 1))];
             zr[b] = lr[k] + ri[k]; zi[b] = rr[k] - li[k]; zr[a] = lr[k] - ri[k]; zi[a] = li[k] + rr[k];
         }
-        fft.inverse(zr, zi); std::copy(zr + B, zr + N, out[0][1 - playing].begin()); std::copy(zi + B, zi + N, out[1][1 - playing].begin());
+        fft.inverse(zr, zi); std::copy(zr + B, zr + N, x.out[0][1 - x.playing].begin()); std::copy(zi + B, zi + N, x.out[1][1 - x.playing].begin());
     }
-    /** run queued work until `target` cost units are done */
-    void run(int target) {
-        while (tasks <= count + 1 && done < target) {
-            if (tasks == 0) { forwardTask(); done += kFftCost; } else if (tasks <= count) { macTask(tasks - 1); done++; } else { inverseTask(); done += kFftCost; }
-            tasks++;
+    int total(int i) const { return s[i].count + 2 * kFftCost; }
+    /** output of the next m frames of the running 64-sample block */
+    void output(const History& h, float* outL, float* outR, int m) const {
+        float y[2][kBlockB] = {};
+        for (int c = 0; c < 2; c++) {
+            const float* x = h.hist[c] + kBlockB + h.fill;
+            for (int t = 0; t < kBlockB; t++) { const float g = head[c][t]; for (int i = 0; i < m; i++) y[c][i] += g * x[i - t]; }
         }
-    }
-    /** called after every kBlock input frames */
-    void tick(const float* l, const float* r) {
-        const int total = count + 2 * kFftCost, slots = B / Convolver::kBlock;
-        std::copy(l, l + Convolver::kBlock, in[0].begin() + B + filled); std::copy(r, r + Convolver::kBlock, in[1].begin() + B + filled); filled += Convolver::kBlock;
-        if (filled == B) {
-            if (later) { if (tasks) { run(total); playing = 1 - playing; } }
-            for (int c = 0; c < 2; c++) { std::copy(in[c].begin(), in[c].end(), work[c].begin()); std::copy(in[c].begin() + B, in[c].end(), in[c].begin()); }
-            filled = 0; done = tasks = 0;
-            if (!later) { run(total); playing = 1 - playing; }
-        } else if (later && tasks <= count + 1) {
-            // the largest stage starts one sub-block later, so that the forward FFTs of both large stages do not coincide
-            const int skip = B > 1024 ? 1 : 0, at = filled / Convolver::kBlock - skip, span = slots - 1 - skip;
-            run((total * at + span - 1) / span);
-        }
+        for (int i = 0; i < std::min(stages, h.stages); i++) for (int c = 0; c < 2; c++) { const float* o = s[i].out[c][s[i].playing].data() + h.s[i].filled + h.fill; for (int k = 0; k < m; k++) y[c][k] += o[k]; }
+        std::copy(y[0], y[0] + m, outL); std::copy(y[1], y[1] + m, outR);
     }
 };
 
-Convolver::Convolver(const float* irL, const float* irR, int length) : len(std::max(0, length)) {
-    for (int i = 0; i < std::min(len, kBlock); i++) { head[0][i] = irL[i]; head[1][i] = irR[i]; }
-    static constexpr int B[3] = { 64, 1024, 8192 }, from[4] = { 64, 2048, 16384, 1 << 30 };
-    for (int s = 0; s < 3 && len > from[s]; s++) stages.push_back(std::make_unique<Stage>(irL + from[s], irR + from[s], std::min(len, from[s + 1]) - from[s], B[s], s > 0));
+namespace {
+/** stores m frames of input; they must not cross a 64-sample boundary */
+void push(Convolver::History& h, const float* inL, const float* inR, int m) {
+    std::copy(inL, inL + m, h.hist[0] + kBlockB + h.fill); std::copy(inR, inR + m, h.hist[1] + kBlockB + h.fill);
 }
-Convolver::~Convolver() = default;
-void Convolver::reset() { fill = 0; for (auto& h : hist) std::fill(h, h + 2 * kBlock, 0.f); for (auto& s : stages) s->reset(); }
+/** advances by m frames; at block boundaries the spectra and the kernels' next outputs are computed */
+void advance(Convolver::History& h, Convolver::Kernel* const* k, int nk, int m) {
+    h.fill += m; if (h.fill < kBlockB) return;
+    h.fill = 0;
+    for (int i = 0; i < h.stages; i++) {
+        auto& in = h.s[i]; const bool later = i > 0;
+        std::copy(h.hist[0] + kBlockB, h.hist[0] + 2 * kBlockB, in.in[0].begin() + in.B + in.filled); std::copy(h.hist[1] + kBlockB, h.hist[1] + 2 * kBlockB, in.in[1].begin() + in.B + in.filled);
+        in.filled += kBlockB;
+        if (in.filled == in.B) {
+            for (int j = 0; j < nk; j++) if (later && i < k[j]->stages && k[j]->s[i].busy) { auto& x = k[j]->s[i]; k[j]->run(i, in, k[j]->total(i)); x.playing = 1 - x.playing; x.sounding = true; }
+            if (!in.transformed) in.transform();
+            for (int c = 0; c < 2; c++) { std::copy(in.in[c].begin(), in.in[c].end(), in.work[c].begin()); std::copy(in.in[c].begin() + in.B, in.in[c].end(), in.in[c].begin()); }
+            in.filled = 0; in.transformed = false;
+            if (!later) in.transform();
+            for (int j = 0; j < nk; j++) if (i < k[j]->stages) {
+                k[j]->begin(i);
+                if (!later) { auto& x = k[j]->s[i]; k[j]->run(i, in, k[j]->total(i)); x.playing = 1 - x.playing; x.sounding = true; }
+            }
+        } else if (later) {
+            // the largest stage starts one sub-block later, so that the forward FFTs of both large stages do not coincide
+            const int slots = in.B / kBlockB, skip = in.B > 1024 ? 1 : 0, at = in.filled / kBlockB - skip, span = slots - 1 - skip;
+            if (at <= 0) continue;
+            if (!in.transformed) in.transform();
+            for (int j = 0; j < nk; j++) if (i < k[j]->stages && k[j]->s[i].busy) k[j]->run(i, in, (k[j]->total(i) * at + span - 1) / span);
+        }
+    }
+    for (auto& x : h.hist) std::copy(x + kBlockB, x + 2 * kBlockB, x);
+}
+} // namespace
 
+Convolver::Convolver(const float* irL, const float* irR, int length) : in(std::make_unique<History>(length)), ir(std::make_unique<Kernel>(irL, irR, length, 3)) {}
+Convolver::~Convolver() = default;
+int Convolver::length() const { return ir->len; }
+void Convolver::reset() { in->reset(); ir->reset(); }
 void Convolver::process(const float* inL, const float* inR, float* outL, float* outR, int n) {
-    for (int k = 0; k < n;) {
-        const int m = std::min(n - k, kBlock - fill);
-        std::copy(inL + k, inL + k + m, hist[0] + kBlock + fill); std::copy(inR + k, inR + k + m, hist[1] + kBlock + fill);
-        float y[2][kBlock] = {};
-        for (int c = 0; c < 2; c++) {
-            const float* x = hist[c] + kBlock + fill;
-            for (int t = 0; t < kBlock; t++) { const float h = head[c][t]; for (int i = 0; i < m; i++) y[c][i] += h * x[i - t]; }
-        }
-        for (auto& s : stages) for (int c = 0; c < 2; c++) { const float* o = s->out[c][s->playing].data() + s->filled + fill; for (int i = 0; i < m; i++) y[c][i] += o[i]; }
-        std::copy(y[0], y[0] + m, outL + k); std::copy(y[1], y[1] + m, outR + k);
-        fill += m; k += m;
-        if (fill == kBlock) {
-            for (auto& s : stages) s->tick(hist[0] + kBlock, hist[1] + kBlock);
-            for (auto& h : hist) std::copy(h + kBlock, h + 2 * kBlock, h);
-            fill = 0;
-        }
+    Kernel* k = ir.get();
+    for (int at = 0; at < n;) {
+        const int m = std::min(n - at, kBlockB - in->fill);
+        push(*in, inL + at, inR + at, m); k->output(*in, outL + at, outR + at, m); advance(*in, &k, 1, m); at += m;
     }
 }
 
 /* ---- background builds ---- */
 struct ConvSlot::Core {
-    std::mutex m; IrBuilder builder; uint32_t built = 0;                               // guarded by m
+    std::mutex m; IrBuilder builder; uint32_t built = 0; int stages = 3, limit = 0;     // guarded by m
     std::atomic<float> spec[6] = {}; std::atomic<uint32_t> serial { 0 };               // written by the audio thread, odd = being written
-    std::atomic<Convolver*> ready { nullptr }, trash { nullptr };
+    std::atomic<Kernel*> ready { nullptr }, trash { nullptr };
     ~Core() { delete ready.load(); delete trash.load(); }
-    Convolver* make(const IrSpec& s) {
+    Kernel* make(const IrSpec& s) {
         std::vector<float> l, r; if (builder) builder(s, l, r); r.resize(l.size());
-        return new Convolver(l.data(), r.data(), (int)l.size());
+        auto* k = new Kernel(l.data(), r.data(), std::min((int)l.size(), limit), stages); k->spec = s; return k;
     }
     void serve() {
         delete trash.exchange(nullptr);
@@ -164,52 +216,62 @@ private:
     }
     std::mutex m; std::vector<std::weak_ptr<ConvSlot::Core>> cores; std::atomic<uint32_t> signal { 0 }; std::atomic<bool> quit { false }; std::thread thread;
 };
+constexpr double kPeriod = .4, kSharpFade = .08;                       // seconds between rebuilds; fade for a switch of the kind of response
 } // namespace
 
 ConvSlot::ConvSlot() : core(std::make_shared<Core>()) { Builder::get().add(core); }
-ConvSlot::~ConvSlot() { delete cur; delete old; }
+ConvSlot::~ConvSlot() { clear(); }
+void ConvSlot::clear() { for (auto*& k : run) { delete k; k = nullptr; } count = 0; fading = false; fade.stop(); }
 void ConvSlot::setBuilder(IrBuilder b) { std::lock_guard g(core->m); core->builder = std::move(b); }
-void ConvSlot::prepare(double sr) {
-    std::lock_guard g(core->m); delete cur; delete old; cur = old = nullptr; delete core->ready.exchange(nullptr); core->built = core->serial.load();
-    fadeLen = std::max(1, (int)(.08 * sr)); warmMax = (int)(.35 * sr); warm = pos = fadeEnd = 0; want = target = {}; clock = allowed = 0; gap = (int)(.25 * sr);
+void ConvSlot::prepare(double sr, double maxSeconds) {
+    std::lock_guard g(core->m); clear(); delete core->ready.exchange(nullptr); core->built = core->serial.load();
+    core->limit = (int)(maxSeconds * sr) + 8192; history = std::make_unique<History>(core->limit); core->stages = history->stages;
+    fade.prepare(sr); want = target = {}; clock = allowed = 0; period = (int)(kPeriod * sr);
 }
 void ConvSlot::buildNow(const IrSpec& s) {
-    std::lock_guard g(core->m); delete old; old = nullptr; delete cur; cur = core->make(s); want = target = s; pos = fadeEnd = 0;
+    std::lock_guard g(core->m); clear(); history->reset(); run[0] = core->make(s); count = 1; want = target = s; clock = allowed = 0;
     delete core->ready.exchange(nullptr); core->built = core->serial.load();
 }
-void ConvSlot::start(Convolver* next) {
-    old = cur; cur = next; pos = 0; warm = std::min(next->length(), warmMax); fadeEnd = old ? warm + fadeLen : 0;
-}
+int ConvSlot::irLength() const { int n = 0; for (int i = 0; i < count; i++) n = std::max(n, run[i]->len); return n; }
 void ConvSlot::request(const IrSpec& s) {
     if (offline) { target = s; return; }
-    if (s == want) return;
-    want = s; const uint32_t n = core->serial.load(); core->serial.store(n + 1); for (int i = 0; i < 6; i++) core->spec[i].store(s.p[i]); core->serial.store(n + 2); Builder::get().poke();
+    if (s == want || clock < allowed) return;
+    want = s; allowed = clock + period;
+    const uint32_t n = core->serial.load(); core->serial.store(n + 1); for (int i = 0; i < 6; i++) core->spec[i].store(s.p[i]); core->serial.store(n + 2); Builder::get().poke();
 }
 void ConvSlot::process(const float* inL, const float* inR, float* outL, float* outR, int n) {
-    if (!offline && !old && core->ready.load()) if (Convolver* next = core->ready.exchange(nullptr)) start(next);
-    for (int k = 0; k < n;) {
-        if (pending() && clock >= allowed) {
-            // offline: swap at exactly this frame; the previous change is complete by then
-            std::lock_guard g(core->m); delete old; old = nullptr; start(core->make(target)); want = target;
-            delete core->ready.exchange(nullptr); core->built = core->serial.load(); allowed = clock + std::max(gap, fadeEnd);
+    if (!offline && count < 3 && core->ready.load()) if (Kernel* next = core->ready.exchange(nullptr)) run[count++] = next;
+    for (int at = 0; at < n;) {
+        // fades start and end on the 64 sample grid only: the same frames for any block split
+        if (history->fill == 0) {
+            if (fading && !fade.running()) retire();
+            if (!fading && count > 1 && run[1]->ready()) {
+                bool sharp = false; for (int i = 0; i < 6; i++) sharp |= (switches >> i & 1) && run[0]->spec.p[i] != run[1]->spec.p[i];
+                fade.startSeconds(kSwitchWarm, sharp ? kSharpFade : kPeriod); fading = true;
+            }
         }
-        const int m = pending() ? (int)std::min<int64_t>(n - k, allowed - clock) : n - k;
-        mixDown(inL + k, inR + k, outL + k, outR + k, m); k += m; clock += m;
+        if (offline && !(target == want) && clock >= allowed && count < 3) {
+            // offline: the response joins at exactly this frame
+            std::lock_guard g(core->m); run[count++] = core->make(target); want = target;
+            delete core->ready.exchange(nullptr); core->built = core->serial.load(); allowed = clock + period;
+        }
+        int m = std::min(n - at, kBlockB - history->fill);
+        if (offline && !(target == want) && clock < allowed) m = (int)std::min<int64_t>(m, allowed - clock);
+        push(*history, inL + at, inR + at, m);
+        if (!count) { std::fill(outL + at, outL + at + m, 0.f); std::fill(outR + at, outR + at + m, 0.f); }
+        else if (!fading) run[0]->output(*history, outL + at, outR + at, m);
+        else {
+            float a[2][kBlockB], b[2][kBlockB]; run[0]->output(*history, a[0], a[1], m); run[1]->output(*history, b[0], b[1], m);
+            fade.mix(a[0], a[1], b[0], b[1], outL + at, outR + at, m);
+        }
+        advance(*history, run, count, m); at += m; clock += m;
     }
 }
-void ConvSlot::mixDown(const float* inL, const float* inR, float* outL, float* outR, int n) {
-    float a[2][128];
-    const bool changing = old && pos < fadeEnd;
-    if (changing) old->process(inL, inR, a[0], a[1], n);
-    if (cur) cur->process(inL, inR, outL, outR, n); else { std::fill(outL, outL + n, 0.f); std::fill(outR, outR + n, 0.f); }
-    // the new response first runs muted until its history is filled, then takes over with equal gain
-    if (changing) for (int i = 0; i < n; i++) {
-        const float g = clampv((float)(pos - warm) / (float)fadeLen, 0.f, 1.f);
-        if (g < 1) { outL[i] = a[0][i] + g * (outL[i] - a[0][i]); outR[i] = a[1][i] + g * (outR[i] - a[1][i]); }   // past the fade: exactly the new one
-        if (pos < fadeEnd) pos++;
-    }
-    // offline keeps the old one until the next swap: nothing is handed to the background thread
-    if (old && !offline && pos >= fadeEnd) { Convolver* none = nullptr; if (core->trash.compare_exchange_strong(none, old)) { old = nullptr; Builder::get().poke(); } }
+/** the old response has been faded out: the next one moves up. Freeing is left to the background thread (offline: done here). */
+void ConvSlot::retire() {
+    if (offline) delete run[0];
+    else { Kernel* none = nullptr; if (!core->trash.compare_exchange_strong(none, run[0])) return; Builder::get().poke(); }
+    run[0] = run[1]; run[1] = run[2]; run[2] = nullptr; count--; fading = false;
 }
 
 /* ---- sample rate of impulse responses ---- */

@@ -1,7 +1,10 @@
 // Playlist commands, context menus, shortcuts and drop targets.
 #include "views/PlaylistParts.h"
 #include "tk/stems.h"
+#include "tk/remix.h"
+#include "tk/songinfo.h"
 #include "views/SampleEditor.h"
+#include "views/BrowserSongs.h"
 #include <cmath>
 
 namespace ui {
@@ -130,17 +133,152 @@ void PlaylistView::renameSource(PClip::Type type, const std::string& id) {
 void PlaylistView::addMarker(double t, const juce::String& name) {
     change("Marker setzen", Playlist, [&](Project& x) { x.markers.push_back({ std::round(t), utf8(name) }); std::stable_sort(x.markers.begin(), x.markers.end(), [](const tk::PMarker& a, const tk::PMarker& b) { return a.t < b.t; }); });
 }
-void PlaylistView::curveCommand(const std::string& id, const juce::String& label, const std::function<void(tk::PAuto&)>& f) {
-    if (autoIndex(s.p(), id) < 0) return;
-    change(label, Autos, [&](Project& x) { auto& a = x.autos[(size_t)autoIndex(x, id)]; f(a); std::stable_sort(a.pts.begin(), a.pts.end(), [](const tk::PAutoPoint& p, const tk::PAutoPoint& q) { return p.t < q.t; }); });
+/* ---------- curves: automation clips and the curves of audio clips share all editing ---------- */
+PlaylistView::CurveRef PlaylistView::curveOf(int64_t u) const {
+    const auto* c = ct::find(s.p(), u); if (!c) return {};
+    if (c->type == PClip::Auto) return { autoIdOf(s.p(), *c), u, {} };
+    const auto i = shownCurve.find(u); return { {}, u, c->type == PClip::Audio && i != shownCurve.end() ? i->second : std::string() };
+}
+const ct::Points* PlaylistView::curvePoints(const CurveRef& r) const {
+    if (r.param.empty()) { const int i = autoIndex(s.p(), r.autoId); return i < 0 ? nullptr : &s.p().autos[(size_t)i].pts; }
+    const auto* c = ct::find(s.p(), r.clip); const auto* e = c ? tk::clipEnv(*c, r.param) : nullptr; return e ? &e->pts : nullptr;
+}
+double PlaylistView::curveOff(const CurveRef& r) const { const auto* c = r.param.empty() ? ct::find(s.p(), r.clip) : nullptr; return c ? c->off : 0; }
+/** runs f on the points; a clip curve is made when needed and dropped when it has no point left */
+void PlaylistView::editCurve(Project& x, const CurveRef& r, const std::function<void(ct::Points&, double&)>& f) const {
+    auto sorted = [](ct::Points& p) { std::stable_sort(p.begin(), p.end(), [](const tk::PAutoPoint& a, const tk::PAutoPoint& b) { return a.t < b.t; }); };
+    if (r.param.empty()) { const int i = autoIndex(x, r.autoId); if (i < 0) return; auto& a = x.autos[(size_t)i]; f(a.pts, a.len); sorted(a.pts); return; }
+    auto* c = ct::find(x, r.clip); if (!c) return;
+    size_t i = 0; while (i < c->env.size() && c->env[i].param != r.param) i++; if (i == c->env.size()) c->env.push_back({ r.param, {} });
+    double len = c->d; f(c->env[i].pts, len); sorted(c->env[i].pts); if (c->env[i].pts.empty()) c->env.erase(c->env.begin() + (std::ptrdiff_t)i);
+}
+void PlaylistView::curveCommand(const CurveRef& r, const juce::String& label, const std::function<void(ct::Points&, double&)>& f) {
+    if (r.param.empty() ? autoIndex(s.p(), r.autoId) < 0 : !ct::find(s.p(), r.clip)) return;
+    change(label, curveWhat(r), [&](Project& x) { editCurve(x, r, f); });
+}
+const tk::ParamDef* PlaylistView::curveDef(const CurveRef& r) const {
+    if (!r.param.empty()) return tk::clipParam(r.param); const int i = autoIndex(s.p(), r.autoId); return i >= 0 && s.p().autos[(size_t)i].addr.kind != tk::ParamAddr::None ? &s.p().autos[(size_t)i].addr.def : nullptr;
+}
+juce::String PlaylistView::curveName(const CurveRef& r) const {
+    if (!r.param.empty()) { const auto* d = tk::clipParam(r.param); return d ? str(d->name) : juce::String(); }
+    const int i = autoIndex(s.p(), r.autoId); return i < 0 ? juce::String() : str(s.p().autos[(size_t)i].name);
+}
+juce::String PlaylistView::valueText(const CurveRef& r, double v) const {
+    if (r.param.empty()) return autoText(autoIndex(s.p(), r.autoId), v);
+    const auto* d = tk::clipParam(r.param); if (!d) return {}; const double x = d->denorm((float)v); auto num = [](double q, int digits) { return juce::String(q, digits).replaceCharacter('.', ','); };
+    if (r.param == "gain") return x <= -59.9 ? juce::String("-∞ dB"_u) : num(x, 1) + " dB";
+    if (r.param == "pitch") return num(x, 2) + " HT";
+    if (r.param == "speed") return juce::String(juce::roundToInt(x * 100)) + " %";
+    if (r.param == "pan") return std::abs(x) < .005 ? juce::String("Mitte") : juce::String(juce::roundToInt(std::abs(x) * 100)) + (x < 0 ? " % L" : " % R");
+    if (r.param == "filter") return std::abs(x) < .005 ? juce::String("offen") : juce::String(x < 0 ? "Tiefpass " : "Hochpass ") + juce::String(juce::roundToInt(std::abs(x) * 100)) + " %";
+    if (r.param == "reso") return juce::String(juce::roundToInt(x)) + " %";
+    return x <= d->min + .01 ? juce::String("aus") : num(x, 1) + " dB";
 }
 void PlaylistView::pointValue(int64_t u, int i) {
-    const auto* c = ct::find(s.p(), u); if (!c || c->type != PClip::Auto) return; const auto id = autoIdOf(s.p(), *c); const auto& a = s.p().autos[(size_t)c->ref]; if (i < 0 || i >= (int)a.pts.size()) return;
-    const bool known = a.addr.kind != tk::ParamAddr::None; const auto d = a.addr.def; const bool pct = !known || d.unit == "%"; const double cur = known ? d.denorm(a.pts[(size_t)i].v) * (pct ? 100 : 1) : a.pts[(size_t)i].v * 100;
-    ask("Wert am Punkt", juce::String(cur, 3).trimCharactersAtEnd("0").trimCharactersAtEnd("."), [this, id, i, d, known, pct](juce::String t) {
+    const auto ref = curveOf(u); const auto* pts = curvePoints(ref); if (!pts || i < 0 || i >= (int)pts->size()) return;
+    const auto* def = curveDef(ref); const bool known = def != nullptr; const tk::ParamDef d = known ? *def : tk::ParamDef {};
+    const bool pct = !known || (d.unit == "%" && ref.param.empty()) || ref.param == "speed"; const double v = (*pts)[(size_t)i].v, cur = known ? d.denorm((float)v) * (pct ? 100 : 1) : v * 100;
+    const auto range = !known ? juce::String("In Prozent, 0 bis 100") : curveName(ref) + ", " + valueText(ref, 0) + " bis " + valueText(ref, 1);
+    ask("Wert am Punkt", juce::String(cur, 3).trimCharactersAtEnd("0").trimCharactersAtEnd("."), [this, ref, i, d, known, pct](juce::String t) {
         t = t.replaceCharacter(',', '.').trim(); if (!t.containsAnyOf("0123456789")) return; const double f = t.getDoubleValue();
-        curveCommand(id, "Automationswert", [&](tk::PAuto& au) { if (i < (int)au.pts.size()) au.pts[(size_t)i].v = juce::jlimit(0.f, 1.f, known ? d.norm((float)(pct ? f / 100 : f)) : (float)f / 100); });
-    }, known ? str(tk::ops::displayName(s.p(), a.addr) + ", " + tk::ops::format(d, d.min) + " bis " + tk::ops::format(d, d.max)) : juce::String("In Prozent, 0 bis 100"));
+        curveCommand(ref, "Automationswert", [&](ct::Points& q, double&) { if (i < (int)q.size()) q[(size_t)i].v = juce::jlimit(0.f, 1.f, known ? d.norm((float)(pct ? f / 100 : f)) : (float)f / 100); });
+    }, range);
+}
+void PlaylistView::showCurve(int64_t u, const std::string& param) { if (param.empty()) shownCurve.erase(u); else { shownCurve[u] = param; selection = { u }; } hot = {}; canvas->repaint(); }
+void PlaylistView::clearCurve(int64_t u, const std::string& param) {
+    const auto* c = ct::find(s.p(), u); if (!c || !tk::clipEnv(*c, param)) return;
+    change("Kurve löschen"_u, Playlist, [&](Project& x) { if (auto* q = ct::find(x, u)) std::erase_if(q->env, [&](const tk::PEnv& e) { return e.param == param; }); });
+}
+void PlaylistView::copyCurve(int64_t from, const std::string& param, const ct::Ids& to) {
+    const auto* c = ct::find(s.p(), from); const auto* e = c ? tk::clipEnv(*c, param) : nullptr; if (!e) return; const tk::PEnv copy = *e; ct::Ids targets; for (const auto u : to) if (u != from) if (const auto* q = ct::find(s.p(), u); q && q->type == PClip::Audio) targets.insert(u);
+    if (targets.empty()) return s.hint("Zuerst die Ziel-Clips mit auswählen"_u);
+    change("Kurve kopieren", Playlist, [&](Project& x) { for (const auto u : targets) if (auto* q = ct::find(x, u)) { std::erase_if(q->env, [&](const tk::PEnv& k) { return k.param == param; }); q->env.push_back(copy); } });
+    for (const auto u : targets) shownCurve[u] = param; canvas->repaint();
+}
+Menu PlaylistView::chooserMenu(int64_t u) {
+    Menu m; const auto* c = ct::find(s.p(), u); if (!c || c->type != PClip::Audio) return m; const auto shown = curveOf(u).param;
+    m.head("Kurve im Clip");
+    for (const auto& d : tk::clipParams()) m.item(str(d.name) + (tk::clipEnv(*c, d.id) ? " •"_u : juce::String()), [this, u, id = d.id] { showCurve(u, id); }, true, shown == d.id);
+    m.sep().item("Keine Kurve anzeigen", [this, u] { showCurve(u, {}); }, !shown.empty());
+    if (!shown.empty() && tk::clipEnv(*c, shown)) {
+        ct::Ids all, track; for (const auto& q : s.p().clips) if (q.type == PClip::Audio && q.uid != u) { if (selection.count(q.uid)) all.insert(q.uid); if (q.track == c->track) track.insert(q.uid); }
+        m.sub("Kurve bearbeiten", curveMenu({ {}, u, shown }).m).item("Kurve löschen"_u, [this, u, shown] { clearCurve(u, shown); })
+            .item("Kurve auf Auswahl übertragen"_u, [this, u, shown, all] { copyCurve(u, shown, all); }, !all.empty()).item("Kurve auf alle Clips der Spur übertragen"_u, [this, u, shown, track] { copyCurve(u, shown, track); }, !track.empty());
+    }
+    return m;
+}
+
+/* ---------- warping, groups, remixing ---------- */
+double PlaylistView::sourceAt(int64_t u, double t) const { const auto* c = ct::find(s.p(), u); return c && c->type == PClip::Audio ? tk::ClipTime(s.p(), *c, *tempoMap).source(t) : 0; }
+void PlaylistView::warpClips(int64_t u, bool on) {
+    ct::Ids ids; for (const auto k : tk::remix::members(s.p(), u)) ids.insert(k); for (const auto k : selection) if (selection.count(u)) ids.insert(k);
+    std::vector<std::pair<std::string, tk::SamplePtr>> unknown; for (const auto k : ids) if (const auto* c = ct::find(s.p(), k); c && c->type == PClip::Audio && !ct::songOf(s.p(), *c)) if (auto q = s.p().sample(c->sample)) unknown.push_back({ c->sample, q });
+    auto apply = [this, ids, on](const std::vector<std::pair<std::string, tk::PSong>>& found) {
+        change(on ? "Dem Projekttempo folgen" : "Festes Tempo", Playlist, [&](Project& x) {
+            for (const auto& [id, song] : found) if (song.bpm > 0) x.songs[id] = song;
+            const tk::PSong* shared = nullptr; std::string source; for (const auto k : ids) if (const auto* c = ct::find(x, k); c && !shared) if ((shared = ct::songOf(x, *c))) source = c->sample;
+            if (shared) { const tk::PSong g = *shared; for (const auto k : ids) if (const auto* c = ct::find(x, k); c && c->type == PClip::Audio && !c->group.empty() && !ct::songOf(x, *c)) x.songs[c->sample] = g; }   // stems share the grid
+            for (const auto k : ids) if (auto* c = ct::find(x, k); c && c->type == PClip::Audio) ct::setWarp(x, *c, on);
+        });
+        for (const auto k : ids) if (const auto* c = ct::find(s.p(), k); c && c->type == PClip::Audio && on && !c->warp) { s.toast("Für dieses Sample wurde kein Tempo erkannt"); break; }
+    };
+    if (unknown.empty() || !on) return apply({});
+    s.hint("Takt und Tempo werden erkannt …"_u);
+    juce::Thread::launch([view = juce::Component::SafePointer<juce::Component>(this), apply, unknown] {
+        std::vector<std::pair<std::string, tk::PSong>> found; for (const auto& [id, q] : unknown) found.push_back({ id, tk::st::analyseSong(*q) });
+        juce::MessageManager::callAsync([view, apply, found] { if (view != nullptr) apply(found); });
+    });
+}
+void PlaylistView::setRate(double r) {
+    const auto ids = selection; change("Abspieltempo", Playlist, [&](Project& x) { for (const auto u : ids) if (auto* c = ct::find(x, u); c && c->type == PClip::Audio) ct::setRate(x, *c, r); });
+}
+void PlaylistView::toggleKeepPitch() {
+    bool all = true; for (const auto& c : ct::pick(s.p(), selection)) if (c.type == PClip::Audio) all &= c.warp ? c.keepPitch : c.stretch;
+    const auto ids = selection; change("Tonhöhe halten"_u, Playlist, [&](Project& x) { for (const auto u : ids) if (auto* c = ct::find(x, u); c && c->type == PClip::Audio) { c->keepPitch = !all; if (!c->warp) ct::setAudio(x, *c, ct::AudioProp::Stretch, all ? 0 : 1); } });
+}
+void PlaylistView::groupSelected() {
+    if (selection.size() < 2) return; const std::vector<int64_t> ids(selection.begin(), selection.end());
+    Project probeCopy = s.p(); tk::remix::group(probeCopy, ids); if (!(probeCopy == s.p())) change("Gruppieren", Playlist, [&](Project& x) { tk::remix::group(x, ids); });
+}
+void PlaylistView::ungroupSelected() {
+    const auto ids = selection; Project probeCopy = s.p(); for (const auto u : ids) tk::remix::ungroup(probeCopy, u);
+    if (!(probeCopy == s.p())) change("Gruppierung lösen"_u, Playlist, [&](Project& x) { for (const auto u : ids) tk::remix::ungroup(x, u); });
+}
+/** delete tool and right click: a group goes together unless one clip is picked with Alt */
+void PlaylistView::removeClipsOf(int64_t u, bool single) {
+    ct::Ids ids { u }; if (!single) for (const auto k : tk::remix::members(s.p(), u)) ids.insert(k);
+    change("Clips löschen"_u, Playlist, [&](Project& x) { ct::removeClips(x, ids); });
+}
+/** the time selection a remix function works on: the range drawn in the clip, else the loop region */
+std::optional<PlaylistView::Range> PlaylistView::remixRange(int64_t u) const {
+    const auto* c = ct::find(s.p(), u); if (!c) return {};
+    double from = 0, to = 0; if (range) { const auto m = tk::remix::members(s.p(), u); if (std::find(m.begin(), m.end(), range->clip) != m.end()) { from = range->from; to = range->to; } }
+    if (to <= from && s.p().loopOn) { from = s.p().loopA; to = s.p().loopB; }
+    from = std::max(from, c->t); to = std::min(to, c->t + c->d); if (to - from < 1) return {}; return Range { u, from, to };
+}
+/** the item appears only if the function really changes something right now */
+void PlaylistView::probe(Menu& m, const juce::String& text, const std::function<void(Project&)>& f) {
+    Project copy = s.p(); f(copy); if (copy == s.p()) return;
+    m.item(text, [this, text, f] { change(text, Playlist | Samples | Mixer, f); selection.clear(); range.reset(); canvas->repaint(); over->repaint(); });
+}
+Menu PlaylistView::remixMenu(int64_t u) {
+    Menu m; const auto* c = ct::find(s.p(), u); if (!c || c->type != PClip::Audio) return m; const double bar = s.p().barTicks(), beat = tk::kPPQ * 4.0 / s.p().sigD;
+    Menu cuts; const std::pair<const char*, double> grids[] = { { "An Taktgrenzen schneiden", bar }, { "An Beats schneiden", beat }, { "In Steps schneiden", (double)tk::kStep } };
+    for (const auto& [name, step] : grids) probe(cuts, str(name), [u, step = step](Project& x) { tk::remix::cutGrid(x, u, step); });
+    if (cuts.m.getNumItems()) m.sub("Schneiden", cuts.m);
+    if (const auto r = remixRange(u)) {
+        const double a = r->from, b = r->to; Menu part;
+        Menu st; const std::pair<const char*, double> steps[] = { { "1/4", beat }, { "1/8", beat / 2 }, { "1/16", beat / 4 }, { "1/32", beat / 8 } };
+        for (const auto& [name, step] : steps) probe(st, str(name), [u, a, b, step = step](Project& x) { tk::remix::stutter(x, u, a, b, step); });
+        if (st.m.getNumItems()) part.sub("Stutter", st.m);
+        probe(part, "Rückwärts abspielen"_u, [u, a, b](Project& x) { tk::remix::reverseRange(x, u, a, b); });
+        const auto seed = (unsigned)juce::Random::getSystemRandom().nextInt();
+        probe(part, "Beats mischen", [u, a, b, beat, seed](Project& x) { tk::remix::shuffle(x, u, a, b, beat, seed); });
+        probe(part, "Zweimal spielen", [u, a, b](Project& x) { tk::remix::repeat(x, u, a, b, 2); }); probe(part, "Viermal spielen", [u, a, b](Project& x) { tk::remix::repeat(x, u, a, b, 4); });
+        probe(part, "Bereich entfernen", [u, a, b](Project& x) { tk::remix::removeRange(x, u, a, b, false); }); probe(part, "Bereich entfernen und Lücke schließen"_u, [u, a, b](Project& x) { tk::remix::removeRange(x, u, a, b, true); });
+        if (part.m.getNumItems()) m.sub("Bereich " + position(s.p(), a) + " bis " + position(s.p(), b), part.m);
+    }
+    return m;
 }
 
 /* ---------- automation ---------- */
@@ -174,19 +312,23 @@ void PlaylistView::createAutomation(const std::string& path, int track, double t
 }
 
 /* ---------- menus ---------- */
-Menu PlaylistView::curveMenu(const std::string& id, int64_t clip) {
-    Menu m;
-    auto mode = [this, id](const juce::String& label, bool hold, bool smooth, bool straight) { curveCommand(id, label, [=](tk::PAuto& a) { for (auto& q : a.pts) { q.hold = hold; q.smooth = smooth; if (straight) q.c = 0; } }); };
-    m.item("Formen und LFO …"_u, [this, id, clip] { showShapes(id, clip); }).sep()
+Menu PlaylistView::curveMenu(const CurveRef& r) {
+    Menu m; using Pts = ct::Points;
+    auto run = [this, r](const juce::String& label, std::function<void(Pts&, double&)> f) { curveCommand(r, label, f); };
+    auto mode = [run](const juce::String& label, bool hold, bool smooth, bool straight) { run(label, [=](Pts& p, double&) { for (auto& q : p) { q.hold = hold; q.smooth = smooth; if (straight) q.c = 0; } }); };
+    m.item("Formen und LFO …"_u, [this, r] { showShapes(r); }).sep()
         .item("Alle Punkte linear", [mode] { mode("Lineare Kurve", false, false, true); }).item("Alle Punkte weich", [mode] { mode("Weiche Kurve", false, true, false); }).item("Alle Punkte als Stufen", [mode] { mode("Stufen", true, false, false); }).sep()
-        .item("Vertikal spiegeln", [this, id] { curveCommand(id, "Automation spiegeln", [](tk::PAuto& a) { a.pts = ct::flipV(a.pts); }); })
-        .item("Horizontal spiegeln", [this, id] { curveCommand(id, "Automation umkehren", [](tk::PAuto& a) { a.pts = ct::flipH(a.pts, a.len); }); })
-        .item("Wertebereich skalieren …"_u, [this, id] { showScale(id); })
-        .item("Doppelt so schnell", [this, id] { curveCommand(id, "Automation stauchen", [](tk::PAuto& a) { a.len = std::round(a.len / 2); a.pts = ct::scaleT(a.pts, .5); }); })
-        .item("Halb so schnell", [this, id] { curveCommand(id, "Automation dehnen", [](tk::PAuto& a) { a.len *= 2; a.pts = ct::scaleT(a.pts, 2); }); })
-        .item("Punkte ausdünnen"_u, [this, id] { curveCommand(id, "Punkte ausdünnen"_u, [](tk::PAuto& a) { a.pts = ct::thin(a.pts, .015); }); }).sep();
-    juce::PopupMenu t; targets(t, [this, id](std::string path) { curveCommand(id, "Automationsziel", [&](tk::PAuto& a) { a.target = path; a.addr = s.p().resolve(path); a.name = tk::ops::displayName(s.p(), a.addr); }); });
-    m.sub("Ziel ändern"_u, t); return m;
+        .item("Vertikal spiegeln", [run] { run("Automation spiegeln", [](Pts& p, double&) { p = ct::flipV(p); }); })
+        .item("Horizontal spiegeln", [run] { run("Automation umkehren", [](Pts& p, double& len) { p = ct::flipH(p, len); }); })
+        .item("Wertebereich skalieren …"_u, [this, r] { showScale(r); })
+        .item("Doppelt so schnell", [run] { run("Automation stauchen", [](Pts& p, double& len) { len = std::round(len / 2); p = ct::scaleT(p, .5); }); })
+        .item("Halb so schnell", [run] { run("Automation dehnen", [](Pts& p, double& len) { len *= 2; p = ct::scaleT(p, 2); }); })
+        .item("Punkte ausdünnen"_u, [run] { run("Punkte ausdünnen"_u, [](Pts& p, double&) { p = ct::thin(p, .015); }); });
+    if (r.param.empty()) {
+        juce::PopupMenu t; targets(t, [this, r](std::string path) { if (autoIndex(s.p(), r.autoId) >= 0) change("Automationsziel", Autos, [&](Project& x) { auto& a = x.autos[(size_t)autoIndex(x, r.autoId)]; a.target = path; a.addr = x.resolve(path); a.name = tk::ops::displayName(x, a.addr); }); });
+        m.sep().sub("Ziel ändern"_u, t);
+    }
+    return m;
 }
 Menu PlaylistView::clipMenu(int64_t u, std::optional<double> t) {
     Menu m; const auto* c = ct::find(s.p(), u); if (!c) return m;
@@ -198,11 +340,18 @@ Menu PlaylistView::clipMenu(int64_t u, std::optional<double> t) {
     if (cp.type == PClip::Audio) {
         if (openSampleEditorHook) m.item("Audio-Eigenschaften …"_u, [this, u] { showProperties(u); });
         bool overlap = false; for (const auto& o : ct::overlapsOf(s.p())) overlap |= o.a == u || o.b == u;
+        m.sub("Kurven", chooserMenu(u).m);
+        m.item("Dem Projekttempo folgen", [this, u, on = !cp.warp] { warpClips(u, on); }, true, cp.warp).item("Tonhöhe halten"_u, [this] { toggleKeepPitch(); }, true, cp.warp ? cp.keepPitch : cp.stretch);
+        juce::PopupMenu rates; const std::pair<const char*, double> speeds[] = { { "Halbes Tempo (1/2)", .5 }, { "Normal (1)", 1 }, { "Doppeltes Tempo (2)", 2 } }; for (const auto& [name, r] : speeds) rates.addItem(str(name), true, std::abs(cp.rate - r) < 1e-4, [this, r = r] { setRate(r); });
+        m.sub("Tempo", rates);
+        if (auto remix = remixMenu(u); remix.m.getNumItems()) m.sub("Remix", remix.m);
+        if (song::canTakeApart()) m.item(str(song::kTakeApartName), [this, u] { song::takeApart(s, u); });
         m.item("Crossfade", [this] { crossfadeSelected(); }, overlap);
         if (const auto pair = ct::transitionPair(s.p(), u, selection); pair.a) {
+            if (openTransitionHook) m.item("Übergang …"_u, [this, pair = pair] { openTransitionHook(s, pair.a, pair.b); });
             juce::PopupMenu x; const std::pair<const char*, ct::Transition> kinds[] = { { "Nur Crossfade", ct::Transition::Fade }, { "Mit Bass-Tausch", ct::Transition::BassSwap }, { "Mit Filterfahrt", ct::Transition::Filter }, { "Über die Lautstärkeregler", ct::Transition::Volume } };
             for (const auto& [name, kind] : kinds) x.addItem(str(name), [this, pair = pair, kind = kind] { makeTransition(pair, kind); });
-            m.sub("Übergang"_u, x);
+            if (!openTransitionHook) m.sub("Übergang"_u, x);
         }
         juce::PopupMenu shapeMenu; for (int k = 0; k < 2; k++) shapeMenu.addItem(k ? "Gleiche Lautheit" : "Linear", true, cp.fadeShape == k, [this, k] { const auto ids = selection; change("Blendenform", Playlist, [&](Project& x) { for (auto& q : x.clips) if (ids.count(q.uid) && q.type == PClip::Audio) q.fadeShape = k; }); });
         m.sub("Blendenform", shapeMenu);
@@ -211,7 +360,7 @@ Menu PlaylistView::clipMenu(int64_t u, std::optional<double> t) {
         m.sub(str("Insert automatisieren (" + s.p().inserts[(size_t)std::clamp(cp.insert, 0, (int)s.p().inserts.size() - 1)].name + ")"), x);
         m.item("An Projekttempo anpassen …"_u, [this, u] { showProperties(u); if (auto* p = dynamic_cast<Props*>(pane.get())) p->askTempo(); });
     }
-    if (cp.type == PClip::Auto) m.sub("Kurve", curveMenu(src, u).m);
+    if (cp.type == PClip::Auto) m.sub("Kurve", curveMenu(curveOf(u)).m);
     m.item("Umbenennen …"_u, [this, cp, src] { renameSource(cp.type, src); });
     Menu colours; colours.colours([this](std::string v) {
         const auto ids = selection; change("Farbe", Playlist | Patterns | Autos, [&](Project& x) { for (auto& q : x.clips) if (ids.count(q.uid)) { if (q.type == PClip::Audio) q.color = v; else { q.color.clear(); if (q.type == PClip::Pattern) x.patterns[(size_t)q.ref].color = v; else x.autos[(size_t)q.ref].color = v; } } });
@@ -221,20 +370,22 @@ Menu PlaylistView::clipMenu(int64_t u, std::optional<double> t) {
     const bool muted = std::all_of(all.begin(), all.end(), [](const PClip& q) { return q.mute; });
     m.item(muted ? "Stummschaltung aufheben" : "Stummschalten", [this] { muteSelected(); }, true, false, "Alt+M");
     if (cp.type != PClip::Audio) m.item("Eigene Kopie erstellen", [this] { uniqueSelected(); });
+    if (all.size() > 1) m.item("Gruppieren", [this] { groupSelected(); }, true, false, "Strg+G");
+    if (std::any_of(all.begin(), all.end(), [](const PClip& q) { return !q.group.empty(); })) m.item("Gruppierung lösen"_u, [this] { ungroupSelected(); }, true, false, "Strg+Umschalt+G");
     m.sep().item("Gleiche auswählen"_u, [this, u] { select(ct::similar(s.p(), u)); }).item("An Songposition schneiden", [this, pos] { splitSelected(pos); }, crosses);
-    if (t) { const double g = grid({}); m.item("Hier schneiden", [this, u, at = g > 0 ? std::round(*t / g) * g : *t] { if (const auto* q = ct::find(s.p(), u); q && q->t < at && q->t + q->d > at) change("Clips schneiden", Playlist, [&](Project& x) { ct::splitClip(x, u, at); }); }); }
+    if (t) { const double g = grid({}); m.item("Hier schneiden", [this, u, at = g > 0 ? std::round(*t / g) * g : *t] { if (const auto* q = ct::find(s.p(), u); q && q->t < at && q->t + q->d > at) change("Clips schneiden", Playlist, [&](Project& x) { ct::splitAt(x, { u }, at); }); }); }
     m.item("Quantisieren", [this] { const double g = grid({}); change("Clips quantisieren", Playlist, [&](Project& x) { ct::quantizeClips(x, selection, g > 0 ? g : tk::kStep); }); });
     m.item("Pattern aus Auswahl", [this] { mergeSelected(); }, std::any_of(all.begin(), all.end(), [](const PClip& q) { return q.type == PClip::Pattern; }));
     m.item("Loop auf Auswahl", [this] { loopSelection(); }, true, false, "Strg+L").sep().item("Löschen"_u, [this] { removeSelected(); }, true, false, "Entf");
     return m;
 }
 Menu PlaylistView::pointMenu(int64_t u, int i) {
-    Menu m; const auto* c = ct::find(s.p(), u); if (!c || c->type != PClip::Auto) return m; const auto id = autoIdOf(s.p(), *c); const auto& a = s.p().autos[(size_t)c->ref]; if (i < 0 || i >= (int)a.pts.size()) return m; const auto q = a.pts[(size_t)i];
-    auto set = [this, id, i](bool hold, bool smooth) { curveCommand(id, "Kurvenform", [=](tk::PAuto& au) { au.pts[(size_t)i].hold = hold; au.pts[(size_t)i].smooth = smooth; }); };
-    m.head(str(a.name) + ": " + autoText(c->ref, q.v)).item("Wert eingeben …"_u, [this, u, i] { pointValue(u, i); }, true, false, "Doppelklick").sep()
+    Menu m; const auto ref = curveOf(u); const auto* pts = curvePoints(ref); if (!pts || i < 0 || i >= (int)pts->size()) return m; const auto q = (*pts)[(size_t)i];
+    auto set = [this, ref, i](bool hold, bool smooth) { curveCommand(ref, "Kurvenform", [=](ct::Points& p, double&) { p[(size_t)i].hold = hold; p[(size_t)i].smooth = smooth; }); };
+    m.head(curveName(ref) + ": " + valueText(ref, q.v)).item("Wert eingeben …"_u, [this, u, i] { pointValue(u, i); }, true, false, "Doppelklick").sep()
         .item("Linear/Kurve", [set] { set(false, false); }, true, !q.hold && !q.smooth).item("Weich", [set] { set(false, true); }, true, q.smooth).item("Stufe halten", [set] { set(true, false); }, true, q.hold)
-        .item("Krümmung zurücksetzen"_u, [this, id, i] { curveCommand(id, "Krümmung zurücksetzen"_u, [i](tk::PAuto& au) { au.pts[(size_t)i].c = 0; }); }, q.c != 0).sep()
-        .item("Punkt löschen"_u, [this, id, i] { curveCommand(id, "Automationspunkt löschen"_u, [i](tk::PAuto& au) { au.pts.erase(au.pts.begin() + i); }); }, a.pts.size() > 1).sub("Kurve", curveMenu(id, u).m);
+        .item("Krümmung zurücksetzen"_u, [this, ref, i] { curveCommand(ref, "Krümmung zurücksetzen"_u, [i](ct::Points& p, double&) { p[(size_t)i].c = 0; }); }, q.c != 0).sep()
+        .item("Punkt löschen"_u, [this, ref, i] { curveCommand(ref, "Automationspunkt löschen"_u, [i](ct::Points& p, double&) { p.erase(p.begin() + i); }); }, pts->size() > 1 || !ref.param.empty()).sub("Kurve", curveMenu(ref).m);
     return m;
 }
 Menu PlaylistView::trackMenu(int i) {
@@ -323,11 +474,11 @@ Menu PlaylistView::mainMenu() {
 /* ---------- shortcuts ---------- */
 bool PlaylistView::key(const juce::KeyPress& k) {
     const auto m = k.getModifiers(); const int c = k.getKeyCode(); const auto ch = k.getTextCharacter();
-    if (c == juce::KeyPress::escapeKey) { if (act) { stopAct(m, false); return true; } if (pane) { closePanel(); return true; } if (!selection.empty()) { select({}); return true; } return false; }
+    if (c == juce::KeyPress::escapeKey) { if (act) { stopAct(m, false); return true; } if (pane) { closePanel(); return true; } if (range) { range.reset(); over->repaint(); return true; } if (!selection.empty()) { select({}); return true; } return false; }
     if (act) return false;
     if (m.isCommandDown()) {
         if (m.isAltDown()) return false;
-        switch (c) { case 'A': selectAll(); return true; case 'C': copy(); return true; case 'X': cut(); return true; case 'V': paste(); return true; case 'B': duplicate(); return true; case 'D': select({}); return true; case 'L': loopSelection(); return true; default: return false; }
+        switch (c) { case 'A': selectAll(); return true; case 'C': copy(); return true; case 'X': cut(); return true; case 'V': paste(); return true; case 'B': duplicate(); return true; case 'D': select({}); return true; case 'L': loopSelection(); return true; case 'G': if (m.isShiftDown()) ungroupSelected(); else groupSelected(); return true; default: return false; }
     }
     if (c == juce::KeyPress::deleteKey || c == juce::KeyPress::backspaceKey) { removeSelected(); return true; }
     const bool left = c == juce::KeyPress::leftKey, right = c == juce::KeyPress::rightKey, up = c == juce::KeyPress::upKey, down = c == juce::KeyPress::downKey;
@@ -376,8 +527,8 @@ void PlaylistView::itemDropped(const SourceDetails& d) {
         if (channel.empty()) return; s.ui.channel = channel; s.ui.pattern = pattern; s.ui.source = { PClip::Pattern, pattern }; select({ uid }); s.flush(); s.uiChanged(); s.openView("pianoroll"); return;
     }
     const auto type = dnd::is(d.description, "sample") ? PClip::Audio : dnd::is(d.description, "auto") ? PClip::Auto : PClip::Pattern;
-    int64_t uid = 0; change("Clip einfügen"_u, Playlist, [&](Project& x) { const int ref = type == PClip::Audio ? -1 : type == PClip::Auto ? s.autom(id) : s.pattern(id); const auto c = ct::makeClip(x, type, ref, type == PClip::Audio ? id : std::string(), track, t); uid = c.uid; ct::addClip(x, c); });
-    curTrack = track; select({ uid }); setSource(type, id);
+    int64_t uid = 0; change("Clip einfügen"_u, Playlist | Samples, [&](Project& x) { const int ref = type == PClip::Audio ? -1 : type == PClip::Auto ? s.autom(id) : s.pattern(id); const auto c = ct::makeClip(x, type, ref, type == PClip::Audio ? id : std::string(), track, t); uid = c.uid; ct::addClip(x, c); song::intoProject(x, uid); });
+    curTrack = track; select({ uid }); setSource(type, id); if (type == PClip::Audio) song::placed(s, uid);
 }
 static bool audioFiles(const juce::StringArray& f) { return !f.isEmpty() && std::all_of(f.begin(), f.end(), [](const juce::String& x) { return juce::File(x).hasFileExtension(kAudioFiles); }); }
 bool PlaylistView::isInterestedInFileDrag(const juce::StringArray& f) { return audioFiles(f); }
@@ -390,13 +541,72 @@ void PlaylistView::filesDropped(const juce::StringArray& f, int x, int y) {
 }
 void PlaylistView::dropFiles(const juce::Array<juce::File>& files, int track, double t) {
     if (files.isEmpty()) return;
-    if (files.size() > 1 || tk::isStemFile(utf8(files[0].getFileName()))) { s.importStems(files, t); return; }
-    // decoded here instead of importAudio: sample and clip must be one undo step
+    const bool stemFile = std::any_of(files.begin(), files.end(), [](const juce::File& f) { return tk::isStemFile(utf8(f.getFileName())); });
+    if (files.size() > 1 || stemFile) {
+        std::vector<double> len; for (const auto& f : files) { std::unique_ptr<juce::AudioFormatReader> r(s.formats.createReaderFor(f)); len.push_back(r && r->sampleRate > 0 ? (double)r->lengthInSamples / r->sampleRate : -1); }   // headers only
+        if (stemFile || song::looksLikeStems(len)) { s.importStems(files, t); return; }
+        const auto [lo, hi] = std::minmax_element(len.begin(), len.end());
+        if (files.size() <= 8 && *lo > 0 && *hi - *lo <= 2) dropMenu(files, track, t).show(); else addSongs(files, track, t);
+        return;
+    }
+    // loaded here instead of importAudio: sample and clip must be one undo step
     try {
-        auto a = s.decode(files[0]); auto q = std::make_shared<tk::Sample>(); q->id = tk::ops::freshId("s"); q->name = utf8(files[0].getFileNameWithoutExtension()); q->sampleRate = a.sampleRate; const bool mono = a.l == a.r; q->ch[0] = std::move(a.l); if (!mono) q->ch[1] = std::move(a.r);
+        auto q = loadSample(files[0]);
         std::string id; int64_t uid = 0;
-        change("Audio einfügen"_u, Samples | Playlist, [&](Project& x) { id = tk::ops::addSample(x, q); const auto c = ct::makeClip(x, PClip::Audio, -1, id, track, t); uid = c.uid; ct::addClip(x, c); });
-        curTrack = track; select({ uid }); setSource(PClip::Audio, id);
+        change("Audio einfügen"_u, Samples | Playlist, [&](Project& x) { id = tk::ops::addSample(x, q); const auto c = ct::makeClip(x, PClip::Audio, -1, id, track, t); uid = c.uid; ct::addClip(x, c); song::intoProject(x, uid, files[0]); });
+        curTrack = track; select({ uid }); setSource(PClip::Audio, id); song::placed(s, uid, files[0]);
     } catch (const std::exception& e) { s.toast(str(e.what())); }
+}
+Menu PlaylistView::dropMenu(const juce::Array<juce::File>& files, int track, double t) {
+    Menu m; m.head(juce::String(files.size()) + " fast gleich lange Dateien"_u).item("Als Stems eines Songs", [this, files, t] { s.importStems(files, t); }).item("Als einzelne Songs", [this, files, track, t] { addSongs(files, track, t); }); return m;
+}
+void PlaylistView::addSongs(const juce::Array<juce::File>& files, int track, double t) {
+    std::vector<std::pair<juce::File, std::shared_ptr<tk::Sample>>> songs;
+    for (const auto& f : files) try { songs.push_back({ f, loadSample(f) }); } catch (const std::exception& e) { s.toast(str(e.what())); }
+    if (songs.empty()) return;
+    // placed at once; grids, warping and positions follow when the analysis is done
+    const bool wasEmpty = s.p().clips.empty(); const double bar = s.p().barTicks(); std::vector<int64_t> made; std::vector<std::string> ids; std::vector<juce::File> from; int row = track;
+    change("Songs einfügen"_u, Samples | Playlist, [&](Project& x) {
+        for (const auto& [f, sample] : songs) {
+            const auto id = tk::ops::addSample(x, sample); const auto c = ct::makeClip(x, PClip::Audio, -1, id, row, t);
+            if (made.empty() && ct::overlaps(x, row, c.t, c.d)) row = tk::ops::freeTrack(x, c.t, c.d, row);
+            made.push_back(c.uid); ids.push_back(id); from.push_back(f); auto k = c; k.track = row; ct::addClip(x, k);
+        }
+        arrangeSongs(x, made, from, row, t, bar);
+    });
+    curTrack = row; select({ made.begin(), made.end() }); setSource(PClip::Audio, ids.front());
+    auto offer = [this, wasEmpty, first = ids.front()] {   // the first song of an empty project may give it its tempo
+        const auto i = s.p().songs.find(first); if (!wasEmpty || i == s.p().songs.end() || i->second.bpm <= 0 || std::abs(i->second.bpm - s.p().tempo) < .005) return; const double bpm = i->second.bpm;
+        sure("Tempo übernehmen?"_u, "Der erste Song hat "_u + juce::String(bpm, 2).trimCharactersAtEnd("0").trimCharactersAtEnd(".") + " BPM. Soll das Projekt dieses Tempo bekommen?", "Tempo übernehmen"_u, [view = juce::Component::SafePointer<juce::Component>(this), this, bpm] { if (view != nullptr) s.setValue("tempo", (float)bpm); });
+    };
+    std::vector<std::pair<juce::File, std::shared_ptr<tk::Sample>>> unknown; for (const auto& q : songs) if (!song::cache().find(q.first)) unknown.push_back(q);
+    if (unknown.empty()) return offer();
+    std::vector<PClip> asPlaced; for (const auto u : made) asPlaced.push_back(*ct::find(s.p(), u));
+    s.hint("Songs werden analysiert …"_u);
+    juce::Thread::launch([view = juce::Component::SafePointer<juce::Component>(this), this, unknown, made, ids, from, row, t, bar, asPlaced, offer, document = s.document()] {
+        std::vector<std::pair<juce::File, song::Analysis>> found; for (const auto& [f, x] : unknown) found.push_back({ f, song::analyse(*x) });
+        juce::MessageManager::callAsync([view, this, found, made, ids, from, row, t, bar, asPlaced, offer, document] {
+            if (view == nullptr || s.document() != document) return;
+            for (const auto& [f, a] : found) song::cache().put(f, a);
+            auto untouched = [&](const Project& x) { for (const auto& k : asPlaced) { const auto* c = ct::find(x, k.uid); if (!c || !(*c == k)) return false; } return true; };
+            const bool move = untouched(s.p());
+            s.amend(Playlist | Samples, [&](Project& x) {
+                if (move && untouched(x)) return arrangeSongs(x, made, from, row, t, bar);
+                for (size_t i = 0; i < ids.size(); i++) if (x.samples.count(ids[i])) if (const auto a = song::cache().find(from[i]); a && a->song.bpm > 0) x.songs.emplace(ids[i], a->song);   // edited meanwhile: the grid only
+            });
+            offer();
+        });
+    });
+}
+/** one song after the other on track `row`; two long ones (over 32 bars) are mixed over 8 bars. Analysed songs take their grid and follow the tempo */
+void PlaylistView::arrangeSongs(Project& x, const std::vector<int64_t>& uids, const std::vector<juce::File>& files, int row, double t, double bar) {
+    double end = t; bool longBefore = false;
+    for (size_t i = 0; i < uids.size(); i++) {
+        auto* c = ct::find(x, uids[i]); if (!c) continue; const bool mix = i > 0 && longBefore && c->d > 32 * bar; const double want = i == 0 ? t : std::max(0.0, mix ? end - 8 * bar : end);
+        c->t = std::round(want); song::intoProject(x, uids[i], files[i]); c = ct::find(x, uids[i]);
+        // a warped song has its bar lines on the project's: move it by whole bars only
+        if (c->warp && i > 0) { const double bars = (want - c->t) / bar; c->t += (mix ? std::round(bars) : std::ceil(bars - 1e-6)) * bar; }
+        c->track = row; end = c->t + c->d; longBefore = c->d > 32 * bar;
+    }
 }
 } // namespace ui

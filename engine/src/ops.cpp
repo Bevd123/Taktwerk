@@ -26,6 +26,18 @@ template <class P> auto* field(P& p, const ParamAddr& a) {
     }
     return (F*)nullptr;
 }
+/** dissolves those of `groups` that have fewer than two clips left */
+void dropLoneGroups(Project& p, const std::set<std::string>& groups) {
+    if (groups.empty()) return;
+    std::map<std::string_view, int> n; for (const auto& c : p.clips) if (groups.count(c.group)) n[c.group]++;
+    std::set<std::string> lone; for (const auto& g : groups) if (n[g] < 2) lone.insert(g);
+    for (auto& c : p.clips) if (lone.count(c.group)) c.group.clear();
+}
+template <class F> void eraseClips(Project& p, F&& gone) {
+    std::set<std::string> touched; std::erase_if(p.clips, [&](const PClip& c) { if (!gone(c)) return false; if (!c.group.empty()) touched.insert(c.group); return true; });
+    dropLoneGroups(p, touched);
+}
+bool finite(double v) { return std::isfinite(v); }
 template <class T> void moveItem(std::vector<T>& v, int from, int to) { auto x = std::move(v[(size_t)from]); v.erase(v.begin() + from); v.insert(v.begin() + to, std::move(x)); }
 /** autos keep a path string; indices are derived from it after every structural change */
 void resolveAutos(Project& p) { for (auto& a : p.autos) a.addr = p.resolve(a.target); }
@@ -93,12 +105,12 @@ static void preset(std::vector<float>& v, std::string& data, const ModuleDef& d,
 void applyPreset(PChannel& c, const ModuleDef& d, const Preset& q) { preset(c.params, c.data, d, q); } void applyPreset(PFx& f, const ModuleDef& d, const Preset& q) { preset(f.params, f.data, d, q); }
 int addPattern(Project& p, const std::string& name) { PPattern q; q.id = freshId("p"); q.name = name.empty() ? "Pattern " + std::to_string(p.patterns.size() + 1) : name; q.len = 0; q.notes.resize(p.channels.size()); q.color = kPalette[p.patterns.size() % 10]; p.patterns.push_back(std::move(q)); return (int)p.patterns.size() - 1; }
 int clonePattern(Project& p, int i) { auto q = p.patterns[(size_t)i]; q.id = freshId("p"); q.name += " Kopie"; for (auto& l : q.notes) for (auto& n : l) n.uid = newUid(); p.patterns.insert(p.patterns.begin() + i + 1, std::move(q)); for (auto& c : p.clips) if (c.type == PClip::Pattern && c.ref > i) c.ref++; return i + 1; }
-static void dropRef(Project& p, PClip::Type t, int i) { std::erase_if(p.clips, [&](const PClip& c) { return c.type == t && c.ref == i; }); for (auto& c : p.clips) if (c.type == t && c.ref > i) c.ref--; }
+static void dropRef(Project& p, PClip::Type t, int i) { eraseClips(p, [&](const PClip& c) { return c.type == t && c.ref == i; }); for (auto& c : p.clips) if (c.type == t && c.ref > i) c.ref--; }
 void removePattern(Project& p, int i) { p.patterns.erase(p.patterns.begin() + i); dropRef(p, PClip::Pattern, i); if (p.patterns.empty()) addPattern(p, ""); }
 int addAuto(Project& p, const std::string& target, double len) { PAuto a; a.id = freshId("a"); a.target = target; a.addr = p.resolve(target); if (a.addr.kind == ParamAddr::None) return -1; a.name = displayName(p, a.addr); a.len = len; const float n = a.addr.def.norm(value(p, a.addr)); a.pts = { { 0, n, 0, false, false }, { len, n, 0, false, false } }; a.color = kPalette[(p.autos.size() * 3 + 5) % 10]; p.autos.push_back(std::move(a)); return (int)p.autos.size() - 1; }
 void removeAuto(Project& p, int i) { p.autos.erase(p.autos.begin() + i); dropRef(p, PClip::Auto, i); }
 PFx newFx(const std::string& type) { PFx f; f.id = freshId("f"); f.type = type; f.on = true; f.mix = 1; if (auto i = Defs::get().effects.find(type); i != Defs::get().effects.end()) { f.params = i->second.defaults(); f.data = i->second.data; } return f; }
-int addInsert(Project& p) { PInsert m {}; m.name = p.inserts.empty() ? "Master" : "Insert " + std::to_string(p.inserts.size()); m.vol = .8f; m.width = 1; m.fx.resize(8); if (!p.inserts.empty()) m.sends[0] = .8f; m.color = p.inserts.empty() ? "#e8705f" : "#6d666b"; p.inserts.push_back(std::move(m)); return (int)p.inserts.size() - 1; }
+int addInsert(Project& p) { if (p.inserts.size() >= 256) return 255; /* the loader's limit: no new one, callers get the last */ PInsert m {}; m.name = p.inserts.empty() ? "Master" : "Insert " + std::to_string(p.inserts.size()); m.vol = .8f; m.width = 1; m.fx.resize(8); if (!p.inserts.empty()) m.sends[0] = .8f; m.color = p.inserts.empty() ? "#e8705f" : "#6d666b"; p.inserts.push_back(std::move(m)); return (int)p.inserts.size() - 1; }
 void removeInsert(Project& p, int i) {
     if (i <= 0 || i >= (int)p.inserts.size()) return; std::vector<char> fed; for (auto& m : p.inserts) fed.push_back(!m.sends.empty());
     p.inserts.erase(p.inserts.begin() + i); fed.erase(fed.begin() + i); remapInserts(p, [&](int x) { return x == i ? -1 : x > i ? x - 1 : x; });
@@ -113,4 +125,50 @@ bool canRoute(const Project& p, int from, int to) { if (from == to || from <= 0)
 void growTracks(Project& p, int n) { while ((int)p.tracks.size() < n) { PTrack t; t.id = freshId("t"); t.name = "Spur " + std::to_string(p.tracks.size() + 1); t.color = "#6d666b"; p.tracks.push_back(std::move(t)); } }
 int freeTrack(const Project& p, double t, double d, int from) { for (int i = from;; i++) { bool ok = true; for (auto& c : p.clips) if (c.track == i && c.t < t + d && c.t + c.d > t) { ok = false; break; } if (ok) return i; } }
 std::string addSample(Project& p, SamplePtr s) { for (auto& [k, v] : p.samples) if (v == s) return k; std::string id = s->id; if (id.empty() || p.samples.count(id)) id = freshId("s"); if (id != s->id) { auto c = std::make_shared<Sample>(*s); c->id = id; s = c; } p.samples[id] = s; return id; }
+void removeSample(Project& p, const std::string& id) { eraseClips(p, [&](const PClip& c) { return c.type == PClip::Audio && c.sample == id; }); p.samples.erase(id); p.songs.erase(id); }
+void cleanSamples(Project& p) {
+    std::set<std::string_view> used; for (const auto& c : p.clips) if (c.type == PClip::Audio) used.insert(c.sample);
+    std::erase_if(p.samples, [&](const auto& s) {
+        if (used.count(s.first)) return false; const std::string quoted = '"' + s.first + '"';   // sampler, pad and slicer data name samples in their JSON
+        for (const auto& c : p.channels) if (c.data.find(quoted) != std::string::npos) return false;
+        for (const auto& m : p.inserts) for (const auto& f : m.fx) if (f.data.find(quoted) != std::string::npos) return false;
+        return true;
+    });
+    std::erase_if(p.songs, [&](const auto& s) { return !p.sample(s.first); });
+}
+void removeClips(Project& p, std::span<const int64_t> uids) { const std::set<int64_t> gone(uids.begin(), uids.end()); eraseClips(p, [&](const PClip& c) { return gone.count(c.uid) != 0; }); }
+void regroup(std::span<PClip> copies) {
+    std::map<std::string, std::string> fresh;
+    for (auto& c : copies) { std::erase_if(c.env, [](const PEnv& e) { return isRecord(e); }); if (c.group.empty()) continue; auto& g = fresh[c.group]; if (g.empty()) g = freshId("g"); c.group = g; }
+}
+void clearEnv(PClip& c, std::string_view param) { std::erase_if(c.env, [&](const PEnv& e) { return param.empty() ? !isRecord(e) : e.param == param; }); }
+void setEnv(PClip& c, const std::string& param, std::vector<PAutoPoint> pts) {
+    std::erase_if(pts, [](const PAutoPoint& q) { return !finite(q.t) || !finite(q.v) || !finite(q.c); });
+    if (isRecord({ param, {} })) {             // data, not a curve: neither sorted nor clamped, and outside the curve limit
+        if (param.size() > 256 || pts.empty()) return clearEnv(c, param);
+        for (auto& e : c.env) if (e.param == param) { e.pts = std::move(pts); return; }
+        c.env.push_back({ param, std::move(pts) }); return;
+    }
+    for (auto& q : pts) { q.t = clampv(q.t, -1e7, 1e7); q.v = clampv(q.v, 0.f, 1.f); q.c = clampv(q.c, -1.f, 1.f); }
+    std::stable_sort(pts.begin(), pts.end(), [](const PAutoPoint& a, const PAutoPoint& b) { return a.t < b.t; });
+    if (pts.size() > 100000) pts.resize(100000);
+    if (param.empty() || param.size() > 64 || pts.empty()) return clearEnv(c, param.empty() ? std::string_view("?") : std::string_view(param));
+    for (auto& e : c.env) if (e.param == param) { e.pts = std::move(pts); return; }
+    if (std::count_if(c.env.begin(), c.env.end(), [](const PEnv& e) { return !isRecord(e); }) < 32) c.env.push_back({ param, std::move(pts) });
+}
+void setSong(Project& p, const std::string& id, PSong s) {
+    s.bpm = finite(s.bpm) && s.bpm > 0 ? clampv(s.bpm, 10.0, 1000.0) : 0;
+    s.first = finite(s.first) ? clampv(s.first, -1e5, 1e6) : 0;
+    s.gridSure = finite(s.gridSure) ? clampv(s.gridSure, 0.f, 1.f) : 0; s.keySure = finite(s.keySure) ? clampv(s.keySure, 0.f, 1.f) : 0;
+    s.beatsPerBar = clampv(s.beatsPerBar, 1, 32); s.root = s.root >= 0 && s.root < 12 ? s.root : -1;
+    // marks must rise in both seconds and beats, else the mapping between them has no inverse
+    std::erase_if(s.marks, [](const PWarp& m) { return !finite(m.sec) || !finite(m.beat) || std::abs(m.sec) > 1e6 || std::abs(m.beat) > 1e7; });
+    std::stable_sort(s.marks.begin(), s.marks.end(), [](const PWarp& a, const PWarp& b) { return a.sec < b.sec; });
+    size_t n = 0; for (const auto& m : s.marks) if (n < 100000 && (n == 0 || (m.sec > s.marks[n - 1].sec + 1e-6 && m.beat > s.marks[n - 1].beat + 1e-6))) s.marks[n++] = m;
+    s.marks.resize(n < 2 ? 0 : n);
+    std::erase_if(s.sections, [](const PSection& q) { return !finite(q.beat) || std::abs(q.beat) > 1e7; });
+    std::stable_sort(s.sections.begin(), s.sections.end(), [](const PSection& a, const PSection& b) { return a.beat < b.beat; });
+    if (s.sections.size() > 1000) s.sections.resize(1000);
+    if (id.empty() || s == PSong {}) p.songs.erase(id); else p.songs[id] = std::move(s);
+}
 } // namespace tk::ops

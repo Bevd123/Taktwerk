@@ -6,6 +6,7 @@
 #include <array>
 #include <cmath>
 #include <type_traits>
+#include <unordered_map>
 
 namespace tk {
 namespace {
@@ -518,12 +519,23 @@ struct Sequencer::Impl {
 
 std::vector<int> matchClips(const Project& a, const Project& b) {
     std::vector<int> from(b.clips.size(), -1); std::vector<char> used(a.clips.size(), 0);
+    auto heard = [](const PClip& c) { return c.type == PClip::Audio && !c.mute; };
+    // the same audio from the same place into the same insert: the running voice can carry on
+    auto sound = [](const PClip& x, const PClip& y) { return x.sample == y.sample && x.t == y.t && x.off == y.off && x.pitch == y.pitch && x.rate == y.rate && x.stretch == y.stretch && x.reverse == y.reverse && x.insert == y.insert; };
+    // by identity first: length, fades, track and group of a clip may change while it plays
+    std::unordered_map<int64_t, size_t> ids;
+    for (size_t o = 0; o < a.clips.size(); o++) if (heard(a.clips[o]) && a.clips[o].uid) ids.emplace(a.clips[o].uid, o);
     for (size_t k = 0; k < b.clips.size(); k++) {
-        const PClip& y = b.clips[k]; if (y.type != PClip::Audio || y.mute) continue;
+        const PClip& y = b.clips[k]; if (!heard(y) || !y.uid) continue;
+        const auto i = ids.find(y.uid); if (i == ids.end() || used[i->second] || !sound(a.clips[i->second], y)) continue;
+        from[k] = (int)i->second; used[i->second] = 1;
+    }
+    // then by content (a project loaded again has new ids): everything has to agree
+    for (size_t k = 0; k < b.clips.size(); k++) {
+        const PClip& y = b.clips[k]; if (!heard(y) || from[k] >= 0) continue;
         for (size_t o = 0; o < a.clips.size(); o++) {
             const PClip& x = a.clips[o];
-            if (used[o] || x.type != PClip::Audio || x.mute || x.sample != y.sample || x.t != y.t || x.d != y.d || x.off != y.off || x.pitch != y.pitch || x.rate != y.rate
-                || x.stretch != y.stretch || x.reverse != y.reverse || x.insert != y.insert || x.fadeIn != y.fadeIn || x.fadeOut != y.fadeOut || x.fadeShape != y.fadeShape || x.track != y.track) continue;
+            if (used[o] || !heard(x) || !sound(x, y) || x.d != y.d || x.fadeIn != y.fadeIn || x.fadeOut != y.fadeOut || x.fadeShape != y.fadeShape || x.track != y.track) continue;
             from[k] = (int)o; used[o] = 1; break;
         }
     }

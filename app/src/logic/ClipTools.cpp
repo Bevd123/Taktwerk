@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cmath>
 #include "tk/dsp.h"
+#include "tk/remix.h"
 
 namespace ui::ct {
 using tk::PClip; using tk::Project; using tk::PAutoPoint;
@@ -14,7 +15,36 @@ double audioTicks(const Project& p, double sec, const PClip& c) { return secToTi
 double contentLen(const Project& p, const PClip& c) {
     if (c.type == PClip::Pattern) return c.ref >= 0 && c.ref < (int)p.patterns.size() ? p.patLen(p.patterns[(size_t)c.ref]) : p.barTicks();
     if (c.type == PClip::Auto) { const double l = c.ref >= 0 && c.ref < (int)p.autos.size() ? p.autos[(size_t)c.ref].len : 0; return l > 0 ? l : p.barTicks(); }
-    const auto s = p.sample(c.sample); return std::max(1.0, audioTicks(p, s && s->frames() ? s->seconds() : 1, c));
+    const auto s = p.sample(c.sample); const double sec = s && s->frames() ? s->seconds() : 1;
+    if (warps(p, c)) { const auto& g = *songOf(p, c); return std::max(1.0, (tk::beatAt(g, sec) - tk::beatAt(g, 0)) * tk::kPPQ / std::max(.01, (double)c.rate)); }
+    return std::max(1.0, audioTicks(p, sec, c));
+}
+const tk::PSong* songOf(const Project& p, const PClip& c) { const auto i = p.songs.find(c.sample); return c.type == PClip::Audio && i != p.songs.end() && i->second.bpm > 0 ? &i->second : nullptr; }
+bool warps(const Project& p, const PClip& c) { return c.warp && songOf(p, c); }
+double maxLength(const Project& p, const PClip& c) { return warps(p, c) ? contentLen(p, c) - c.off / std::max(.01, (double)c.rate) : contentLen(p, c) - c.off; }
+
+bool setWarp(Project& p, PClip& c, bool on) {
+    const auto* g = songOf(p, c); if (!g || c.warp == on) return g != nullptr;
+    const tk::TempoMap m(p); const tk::ClipTime now(p, c, m); const double from = now.source(0), to = now.source(c.d);
+    if (on) {
+        const double first = tk::beatAt(*g, 0), b0 = tk::beatAt(*g, from), b1 = tk::beatAt(*g, to);
+        c.warp = true; c.rate = 1; c.off = (b0 - first) * tk::kPPQ; c.d = std::max(6.0, std::round((b1 - b0) * tk::kPPQ));
+        const double bpb = std::max(1, g->beatsPerBar), line = c.t + (std::ceil(b0 / bpb - 1e-6) * bpb - b0) * tk::kPPQ, bar = p.barTicks(); double shift = std::round(line / bar) * bar - line; if (c.t + shift < 0) shift += bar;
+        c.t += shift;
+    } else {
+        c.warp = false; c.rate = 1; const double s = clipSpeed(c), spt = 60 / (m.bpm(c.t) * tk::kPPQ); c.off = from / (spt * s); c.d = std::max(6.0, std::round((to - from) / (spt * s)));
+    }
+    clampFades(c); return true;
+}
+void setRate(const Project& p, PClip& c, double r) {
+    if (!warps(p, c)) return setAudio(p, c, AudioProp::Rate, r);
+    r = std::clamp(r, .25, 4.0); const double old = c.rate > 0 ? c.rate : 1; c.rate = (float)r; c.d = std::max(1.0, std::round(std::min(c.d * old / r, maxLength(p, c)))); clampFades(c);
+}
+double envelopeAt(const PClip& c, double t) {
+    double g = 1; if (tk::clipEnv(c, "gain")) { const double db = tk::envReal(c, "gain", t); g = db <= -59.9 ? 0 : std::pow(10.0, db / 20); }
+    if (c.fadeIn > 0 && t < c.fadeIn) g *= fadeGain(c.fadeShape, t / c.fadeIn);
+    if (c.fadeOut > 0 && t > c.d - c.fadeOut) g *= fadeGain(c.fadeShape, (c.d - t) / c.fadeOut);
+    return g;
 }
 PClip makeClip(const Project& p, PClip::Type type, int ref, const std::string& sample, int track, double t, double d) {
     PClip c {}; c.type = type; c.ref = type == PClip::Audio ? -1 : ref; if (type == PClip::Audio) c.sample = sample; c.track = track; c.t = std::max(0.0, std::round(t)); c.gain = 1; c.rate = 1; c.uid = tk::newUid();
@@ -27,13 +57,15 @@ bool overlaps(const Project& p, int track, double t, double d) { for (auto& c : 
 void clampFades(PClip& c) { c.fadeIn = std::clamp(c.fadeIn, 0.0, c.d); c.fadeOut = std::clamp(c.fadeOut, 0.0, c.d - c.fadeIn); }
 void resizeLeft(const Project& p, PClip& c, double t, double min) {
     const double end = c.t + c.d; double nt = std::max(0.0, std::min(std::round(t), end - min));
-    if (c.type != PClip::Pattern) nt = std::max(nt, std::ceil(c.t - c.off));
-    double off = c.off + nt - c.t; if (c.type == PClip::Pattern) off = wrap(off, contentLen(p, c));
+    const double k = warps(p, c) ? std::max(.01, (double)c.rate) : 1;                  // warped offsets count source beats
+    if (c.type != PClip::Pattern) nt = std::max(nt, std::ceil(c.t - c.off / k));
+    double off = c.off + (nt - c.t) * k; if (c.type == PClip::Pattern) off = wrap(off, contentLen(p, c));
+    for (auto& e : c.env) if (!tk::isRecord(e)) for (auto& q : e.pts) q.t -= nt - c.t;
     c.off = off; c.t = nt; c.d = end - nt; if (c.type == PClip::Audio) clampFades(c);
 }
 void resizeRight(Project& p, PClip& c, double end, double min) {
     double d = std::max(min, std::round(end - c.t));
-    if (c.type == PClip::Audio && p.sample(c.sample)) d = std::min(d, std::max(min, std::round(contentLen(p, c) - c.off)));
+    if (c.type == PClip::Audio && p.sample(c.sample)) d = std::min(d, std::max(min, std::round(maxLength(p, c))));
     c.d = d; if (c.type == PClip::Audio) clampFades(c);
     if (c.type == PClip::Auto && c.ref >= 0) { auto& a = p.autos[(size_t)c.ref]; a.len = std::max(a.len, c.off + d); }
 }
@@ -42,18 +74,30 @@ void stretchEdge(const PClip& o, PClip& c, bool left, double dt) {
     if (left) c.t = std::max(0.0, o.t + o.d - std::round(o.d / k));
     c.rate = (float)((o.stretch ? rate : clipSpeed(o)) * k); c.stretch = true; c.d = std::round(o.d / k); c.off = std::round(o.off / k);
     c.fadeIn = std::round(o.fadeIn / k); c.fadeOut = std::round(o.fadeOut / k); clampFades(c);
+    if (o.warp) { c.off = o.off; c.rate = (float)(rate * k); c.stretch = o.stretch; }
+    c.env = o.env; for (auto& e : c.env) if (!tk::isRecord(e)) for (auto& q : e.pts) q.t = std::round(q.t / k);
 }
 void slip(const Project& p, PClip& c, double dt, double off0) {
+    if (warps(p, c)) { const double total = contentLen(p, c) * c.rate; c.off = std::clamp(std::round(off0 - dt * c.rate), 0.0, std::max(0.0, total - c.d * c.rate)); return; }
     const double len = contentLen(p, c), o = std::round(off0 - dt);
     c.off = c.type == PClip::Pattern ? wrap(o, len) : std::max(0.0, std::min(o, std::max(0.0, std::round(len - std::min(c.d, len)))));
 }
 int64_t splitClip(Project& p, int64_t uid, double t, int64_t id) {
     auto* c = find(p, uid); t = std::round(t); if (!c || t <= c->t || t >= c->t + c->d) return 0;
-    PClip r = *c; r.uid = id ? id : tk::newUid(); r.t = t; r.d = c->t + c->d - t; r.off = c->off + t - c->t; if (c->type == PClip::Pattern) r.off = std::fmod(r.off, contentLen(p, *c));
+    PClip r = *c; r.uid = id ? id : tk::newUid(); r.t = t; r.d = c->t + c->d - t; r.off = c->off + (warps(p, *c) ? tk::clipProgress(*c, t - c->t) * c->rate : t - c->t); if (c->type == PClip::Pattern) r.off = std::fmod(r.off, contentLen(p, *c));
+    std::erase_if(r.env, [](const tk::PEnv& e) { return tk::isRecord(e); }); for (auto& e : r.env) for (auto& q : e.pts) q.t -= t - c->t;
     c->d = t - c->t; if (c->type == PClip::Audio) { c->fadeOut = 0; r.fadeIn = 0; clampFades(*c); clampFades(r); }
     const int64_t u = r.uid; p.clips.push_back(std::move(r)); return u;
 }
-std::vector<int64_t> splitAt(Project& p, const Ids& ids, double t) { std::vector<int64_t> out; for (auto u : ids) if (auto r = splitClip(p, u, t)) out.push_back(r); return out; }
+std::vector<int64_t> splitAt(Project& p, const Ids& ids, double t) {
+    std::vector<int64_t> out;
+    for (auto u : ids) {   // audio clips are cut by tk::remix, which keeps curves and groups right
+        const auto* c = find(p, u); if (!c || t <= c->t || t >= c->t + c->d) continue;
+        if (c->type == PClip::Audio) { const auto made = tk::remix::cut(p, u, { t }); out.insert(out.end(), made.begin(), made.end()); }
+        else if (auto r = splitClip(p, u, t)) out.push_back(r);
+    }
+    return out;
+}
 
 Moved moveClips(Project& p, const std::map<int64_t, Pos>& orig, double dt, int dTrack) {
     if (orig.empty()) return { 0, 0 };
@@ -63,8 +107,8 @@ Moved moveClips(Project& p, const std::map<int64_t, Pos>& orig, double dt, int d
     return { dt, dTrack };
 }
 std::vector<int64_t> cloneClips(Project& p, const std::vector<PClip>& src, double dt, int dTrack, const std::vector<int64_t>* uids) {
-    std::vector<int64_t> out; size_t i = 0;
-    for (const auto& s : src) { PClip c = s; c.uid = uids && i < uids->size() ? (*uids)[i] : tk::newUid(); i++; c.t = std::max(0.0, s.t + dt); c.track = std::clamp(s.track + dTrack, 0, kMaxTracks - 1); out.push_back(c.uid); addClip(p, std::move(c)); }
+    std::vector<int64_t> out; size_t i = 0; auto copies = src; tk::ops::regroup(copies);   // copies form their own groups, without transition records
+    for (const auto& s : copies) { PClip c = s; c.uid = uids && i < uids->size() ? (*uids)[i] : tk::newUid(); i++; c.t = std::max(0.0, s.t + dt); c.track = std::clamp(s.track + dTrack, 0, kMaxTracks - 1); out.push_back(c.uid); addClip(p, std::move(c)); }
     return out;
 }
 Bounds bounds(const std::vector<PClip>& l) {
@@ -76,7 +120,7 @@ std::vector<int64_t> duplicateAfter(Project& p, const Ids& ids, double grid) {
     const auto src = pick(p, ids); const auto b = bounds(src); if (!b.any) return {};
     const double g = grid > 0 ? grid : 1, len = std::max(g, std::ceil((b.b - b.a) / g) * g); return cloneClips(p, src, len, 0);
 }
-void removeClips(Project& p, const Ids& ids) { std::erase_if(p.clips, [&](const PClip& c) { return ids.count(c.uid) > 0; }); }
+void removeClips(Project& p, const Ids& ids) { const std::vector<int64_t> l(ids.begin(), ids.end()); tk::ops::removeClips(p, l); }
 void quantizeClips(Project& p, const Ids& ids, double g) { if (g > 0) for (auto& c : p.clips) if (ids.count(c.uid)) { c.t = std::round(c.t / g) * g; if (c.type != PClip::Audio) c.d = std::max(g, std::round(c.d / g) * g); else clampFades(c); } }
 static bool sameSource(const PClip& a, const PClip& b) { return a.type == b.type && (a.type == PClip::Audio ? a.sample == b.sample : a.ref == b.ref); }
 Ids similar(const Project& p, int64_t uid) { Ids out; if (const auto* c = find(p, uid)) for (auto& x : p.clips) if (sameSource(x, *c)) out.insert(x.uid); return out; }
@@ -260,6 +304,8 @@ void setAudio(const Project& p, PClip& c, AudioProp k, double v) {
     if (k == AudioProp::FadeIn) { c.fadeIn = std::clamp(std::round(v), 0.0, c.d - c.fadeOut); return; }
     if (k == AudioProp::FadeOut) { c.fadeOut = std::clamp(std::round(v), 0.0, c.d - c.fadeIn); return; }
     if (k == AudioProp::Reverse) { c.reverse = v > .5; return; }
+    if (warps(p, c) && (k == AudioProp::Pitch || k == AudioProp::Stretch)) { if (k == AudioProp::Pitch) c.pitch = (float)std::clamp(v, -24.0, 24.0); else c.stretch = v > .5; return; }
+    if (warps(p, c) && k == AudioProp::Rate) return setRate(p, c, v);
     const bool full = std::abs(c.d - (contentLen(p, c) - c.off)) < 2; const double s0 = clipSpeed(c);
     if (k == AudioProp::Pitch) c.pitch = (float)std::clamp(v, -24.0, 24.0); else if (k == AudioProp::Rate) c.rate = (float)std::clamp(v, .25, 4.0); else c.stretch = v > .5;
     const double q = s0 / clipSpeed(c); if (std::abs(q - 1) < 1e-9) return;

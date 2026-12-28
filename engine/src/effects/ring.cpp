@@ -1,4 +1,5 @@
 // Ring modulator / AM with a swept carrier. Port of 'ring' in effects/mod.js.
+#include "tk/crossfade.h"
 #include "tk/fxlfo.h"
 #include "tk/api.h"
 namespace tk {
@@ -13,10 +14,10 @@ class Ring final : public Effect {
 public:
     explicit Ring(const ModuleDef& d) : Effect(d), iFreq(p("freq")), iWave(p("wave")), iAm(p("am")), iAmt(p("amt")), iRate(p("lrate")), iMix(p("mix")), iOut(p("out")) { stdWave(0); }
     void prepare(double s) override {
-        sr = s; phase = 0; swapT = -1; hold = (int)(.014 * s); back = (int)(.024 * s); ph = lfoPh = 0;
+        sr = s; phase = 0; ph = lfoPh = 0; fade.prepare(s);
         for (auto* q : { &freq, &amt, &rate }) q->time(.012, s / kCtl);
         for (auto* q : { &depth, &base, &out }) q->time(.012, s);
-        fade.time(.0025, s); fade.snap(1); mix.prepare(s); wave = (int)v[(size_t)iWave];
+        mix.prepare(s); wave = was = (int)v[(size_t)iWave];
         for (size_t i = 0; i < v.size(); i++) setParam((int)i, v[i], true);
         fresh = true;
     }
@@ -26,10 +27,7 @@ public:
         else if (i == iAm) { DryWet::put(depth, 1.35f - x * .85f, now); DryWet::put(base, x * .5f, now); }
         else if (i == iMix) mix.mix(x, now);
         else if (i == iOut) DryWet::put(out, dbGain(x), now);
-        else if (i == iWave) {
-            if (now) wave = clampv((int)std::lround(x), 0, 3);
-            else if (swapT < 0 || swapT >= hold) { swapT = 0; fade.time(.0025, sr); fade.set(0); }
-        }
+        else if (i == iWave && now) { wave = was = clampv((int)std::lround(x), 0, 3); fade.stop(); }
     }
     void process(float* l, float* r, int n, const float*, const float*) override {
         sanitise(l, n); sanitise(r, n);
@@ -39,7 +37,9 @@ public:
             float wl[kCtl], wr[kCtl];
             for (int k = 0; k < m; k++) {
                 float at1 = (float)ph; if (at1 >= 1) at1 = 0;            // the conversion can round up to 1
-                const float car = Wave::read(tab, at1) * ramp(fade), g = ramp(base) + car * ramp(depth);
+                float car = Wave::read(tab, at1);
+                if (fade.running()) { const float old = Wave::read(oldTab, at1); float a, b; fade.step(old, old, car, car, a, b); car = a * old + b * car; }
+                const float g = ramp(base) + car * ramp(depth);
                 wl[k] = l[at + k] * g; wr[k] = r[at + k] * g;
                 ph += inc; inc += dInc; ph -= std::floor(ph);
             }
@@ -51,20 +51,18 @@ public:
 private:
     double freqNow() const { return freq.y * std::exp2(amt.y * std::sin(k2Pi * (float)lfoPh) / 1200.f); }
     void control() {
-        if (swapT >= 0) {
-            if (swapT >= hold) wave = clampv((int)std::lround(v[(size_t)iWave]), 0, 3);
-            if (swapT >= back) { fade.time(.004, sr); fade.set(1); swapT = -1; } else swapT += kCtl;
-        }
+        const int w = clampv((int)std::lround(v[(size_t)iWave]), 0, 3);
+        if (w != wave && !fade.running()) { was = wave; wave = w; fade.start(); }
         for (auto* s : { &freq, &amt, &rate }) if (s->y != s->t) { s->next(); if (std::abs(s->t - s->y) <= 1e-4f * (std::abs(s->t) + .1f)) s->y = s->t; }
         if (fresh) { inc = freqNow() / sr; fresh = false; }          // parameters loaded after prepare() apply at once
         // the increment glides linearly to the value at the end of this control period
         lfoPh += rate.y * kCtl / sr; lfoPh -= std::floor(lfoPh);
         const double target = freqNow() / sr; dInc = (target - inc) / kCtl;
-        tab = stdWave(kWave[wave]).tab((float)(target * sr), sr);
+        tab = stdWave(kWave[wave]).tab((float)(target * sr), sr); oldTab = stdWave(kWave[was]).tab((float)(target * sr), sr);
     }
     const int iFreq, iWave, iAm, iAmt, iRate, iMix, iOut;
-    Smooth freq, amt, rate, depth, base, out, fade; DryWet mix; Wave::Tab tab {};
-    double sr = 44100, ph = 0, lfoPh = 0, inc = 0, dInc = 0; int wave = 0, phase = 0, swapT = -1, hold = 0, back = 0; bool fresh = true;
+    Smooth freq, amt, rate, depth, base, out; CrossFade fade; DryWet mix; Wave::Tab tab {}, oldTab {};
+    double sr = 44100, ph = 0, lfoPh = 0, inc = 0, dInc = 0; int wave = 0, was = 0, phase = 0; bool fresh = true;
 };
 } // namespace
 std::unique_ptr<Effect> make_fx_ring(const ModuleDef& d) { return std::make_unique<Ring>(d); }

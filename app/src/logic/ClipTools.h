@@ -5,6 +5,7 @@
 #include <set>
 #include <string>
 #include <vector>
+#include "tk/cliptime.h"
 #include "tk/ops.h"
 
 namespace ui::ct {
@@ -17,6 +18,16 @@ double secToTicks(double sec, double tempo);
 double clipSpeed(const tk::PClip&);
 double audioTicks(const tk::Project&, double seconds, const tk::PClip&);             // whole content at the project tempo
 double contentLen(const tk::Project&, const tk::PClip&);
+double maxLength(const tk::Project&, const tk::PClip&);                              // longest d from the present offset
+const tk::PSong* songOf(const tk::Project&, const tk::PClip&);                        // only with a known tempo
+bool warps(const tk::Project&, const tk::PClip&);
+
+/** warp on: the beats follow the project, the clip moves by less than half a bar so that bar lines meet. false: no beat grid */
+bool setWarp(tk::Project&, tk::PClip&, bool on);
+/** playback rate .5 / 1 / 2: the clip keeps its material */
+void setRate(const tk::Project&, tk::PClip&, double rate);
+/** linear factor of the clip's gain curve and fades at t ticks after its start */
+double envelopeAt(const tk::PClip&, double tick);
 /** ref: pattern/auto index, sample: id for audio. d = 0 uses the content length */
 tk::PClip makeClip(const tk::Project&, tk::PClip::Type, int ref, const std::string& sample, int track, double t, double d = 0);
 tk::PClip& addClip(tk::Project&, tk::PClip);                                          // grows the track list; returns the clip inside the project

@@ -101,12 +101,12 @@ void PlaylistView::showProperties(int64_t u) {
     const auto* c = ct::find(s.p(), u); if (!c || c->type != PClip::Audio) return;
     pane = std::make_unique<Props>(*this, u); addAndMakeVisible(*pane); pane->setTopLeftPosition(std::max(0, getWidth() - pane->getWidth() - 14), std::max(0, std::min(kBar + kTop + 8, getHeight() - pane->getHeight()))); pane->resized(); pane->refresh();
 }
-void PlaylistView::showShapes(const std::string& id, int64_t clip) {
-    const int i = s.autom(id); if (i < 0) return; const auto* c = ct::find(s.p(), clip);
-    pane = std::make_unique<Shapes>(*this, id, c ? c->off : 0, c ? c->d : s.p().autos[(size_t)i].len); addAndMakeVisible(*pane); pane->setTopLeftPosition(std::max(0, getWidth() - pane->getWidth() - 14), std::max(0, std::min(kBar + 8, getHeight() - pane->getHeight()))); pane->resized();
+void PlaylistView::showShapes(const CurveRef& ref) {
+    const int i = s.autom(ref.autoId); const auto* c = ct::find(s.p(), ref.clip); if (ref.param.empty() ? i < 0 : !c) return;
+    pane = std::make_unique<Shapes>(*this, ref, ref.param.empty() && c ? c->off : 0, c ? c->d : s.p().autos[(size_t)i].len); addAndMakeVisible(*pane); pane->setTopLeftPosition(std::max(0, getWidth() - pane->getWidth() - 14), std::max(0, std::min(kBar + 8, getHeight() - pane->getHeight()))); pane->resized();
 }
-void PlaylistView::showScale(const std::string& id) {
-    if (s.autom(id) < 0) return; pane = std::make_unique<Scale>(*this, id); addAndMakeVisible(*pane); pane->setTopLeftPosition(std::max(0, getWidth() - pane->getWidth() - 14), std::max(0, std::min(kBar + kTop + 8, getHeight() - pane->getHeight()))); pane->resized();
+void PlaylistView::showScale(const CurveRef& ref) {
+    if (!curvePoints(ref)) return; pane = std::make_unique<Scale>(*this, ref); addAndMakeVisible(*pane); pane->setTopLeftPosition(std::max(0, getWidth() - pane->getWidth() - 14), std::max(0, std::min(kBar + kTop + 8, getHeight() - pane->getHeight()))); pane->resized();
 }
 
 PlaylistView::Props::Props(PlaylistView& x, int64_t u) : Panel(x, "Audio-Clip", 320, 300), clip(u), stretch(nullptr, "Tonhöhe halten"_u, "Tempo ändern, ohne die Tonhöhe zu ändern"_u, [this] { if (auto* c = ct::find(v.s.p(), clip)) set(ct::AudioProp::Stretch, c->stretch ? 0 : 1); }),
@@ -160,7 +160,7 @@ void PlaylistView::Props::askTempo() {
     juce::Thread::launch([q, show] { double bpm = tk::st::detectBpm(*q); if (bpm <= 0) bpm = ct::guessBpm(q->seconds()); juce::MessageManager::callAsync([show, bpm] { show(bpm); }); });
 }
 
-PlaylistView::Shapes::Shapes(PlaylistView& x, const std::string& id, double o, double l) : Panel(x, "Formen und LFO", 330, 326), autoId(id), off(o), len(l), dice("dice", "Neu würfeln"_u, "Andere Zufallswerte"_u, [this] { seed = (uint32_t)juce::Random::getSystemRandom().nextInt(); repaint(); }),
+PlaylistView::Shapes::Shapes(PlaylistView& x, const CurveRef& id, double o, double l) : Panel(x, "Formen und LFO", 330, 326), ref(id), off(o), len(l), dice("dice", "Neu würfeln"_u, "Andere Zufallswerte"_u, [this] { seed = (uint32_t)juce::Random::getSystemRandom().nextInt(); repaint(); }),
     ok(nullptr, "Übernehmen"_u, "Kurve im Clip ersetzen"_u, [this] { juce::MessageManager::callAsync([p = juce::Component::SafePointer<juce::Component>(this)] { if (auto* self = dynamic_cast<Shapes*>(p.getComponent())) self->apply(); }); }) {
     int i = 1; for (const auto& q : ct::shapes()) shape.addItem(juce::String::fromUTF8(q.name), i++); shape.setSelectedId(1, juce::dontSendNotification);
     for (const char* n : { "1/16", "1/8", "1/8 Triole", "1/4", "1/2", "1 Takt", "2 Takte", "4 Takte" }) period.addItem(n, period.getNumItems() + 1); period.setSelectedId(4, juce::dontSendNotification);
@@ -173,8 +173,8 @@ ct::Points PlaylistView::Shapes::points() const {
     const double bar = v.s.p().barTicks(), periods[] = { 24, 48, 32, 96, 192, bar, bar * 2, bar * 4 };
     return ct::genShape(ct::shapes()[(size_t)std::max(0, shape.getSelectedId() - 1)].id, len, periods[std::max(0, period.getSelectedId() - 1)], { lo.getValue(), hi.getValue(), phase.getValue(), duty.getValue(), seed });
 }
-void PlaylistView::Shapes::apply() { const auto pts = points(); v.curveCommand(autoId, "Automationsform", [&](tk::PAuto& a) { ct::applyShape(a, off, len, pts); }); v.closePanel(); }
-bool PlaylistView::Shapes::stale() const { return v.s.autom(autoId) < 0; }
+void PlaylistView::Shapes::apply() { const auto pts = points(); v.curveCommand(ref, "Automationsform", [&](ct::Points& q, double& total) { tk::PAuto a {}; a.pts = q; a.len = total; ct::applyShape(a, off, len, pts); q = a.pts; total = a.len; }); v.closePanel(); }
+bool PlaylistView::Shapes::stale() const { return ref.param.empty() ? v.s.autom(ref.autoId) < 0 : !ct::find(v.s.p(), ref.clip); }
 void PlaylistView::Shapes::body(juce::Rectangle<int> r) {
     r.removeFromTop(92); auto row = [&](juce::Component& c) { c.setBounds(r.removeFromTop(24).withTrimmedLeft(90)); r.removeFromTop(4); };
     for (juce::Component* c : std::initializer_list<juce::Component*> { &shape, &period, &lo, &hi, &phase, &duty }) row(*c);
@@ -187,13 +187,13 @@ void PlaylistView::Shapes::paint(juce::Graphics& g) {
     labels(g, { &shape, &period, &lo, &hi, &phase, &duty }, { "Form", "Periode", "Minimum", "Maximum", "Phase", "Pulsbreite" });
 }
 
-PlaylistView::Scale::Scale(PlaylistView& x, const std::string& id) : Panel(x, "Wertebereich skalieren", 300, 130), autoId(id), ok(nullptr, "Skalieren", "Kurve auf diesen Bereich strecken", [this] { juce::MessageManager::callAsync([p = juce::Component::SafePointer<juce::Component>(this)] { if (auto* self = dynamic_cast<Scale*>(p.getComponent())) self->apply(); }); }) {
+PlaylistView::Scale::Scale(PlaylistView& x, const CurveRef& id) : Panel(x, "Wertebereich skalieren", 300, 130), ref(id), ok(nullptr, "Skalieren", "Kurve auf diesen Bereich strecken", [this] { juce::MessageManager::callAsync([p = juce::Component::SafePointer<juce::Component>(this)] { if (auto* self = dynamic_cast<Scale*>(p.getComponent())) self->apply(); }); }) {
     styleSlider(lo, 0, 1, percent); styleSlider(hi, 0, 1, percent); hi.setValue(1, juce::dontSendNotification); addAndMakeVisible(lo); addAndMakeVisible(hi); addAndMakeVisible(ok);
 }
 void PlaylistView::Scale::apply() {
-    v.curveCommand(autoId, "Automation skalieren", [&](tk::PAuto& a) { float mn = 1, mx = 0; for (auto& p : a.pts) { mn = std::min(mn, p.v); mx = std::max(mx, p.v); } for (auto& p : a.pts) p.v = mx > mn ? (p.v - mn) / (mx - mn) : p.v; a.pts = ct::scaleV(a.pts, lo.getValue(), hi.getValue()); }); v.closePanel();
+    v.curveCommand(ref, "Automation skalieren", [&](ct::Points& q, double&) { float mn = 1, mx = 0; for (auto& p : q) { mn = std::min(mn, p.v); mx = std::max(mx, p.v); } for (auto& p : q) p.v = mx > mn ? (p.v - mn) / (mx - mn) : p.v; q = ct::scaleV(q, lo.getValue(), hi.getValue()); }); v.closePanel();
 }
-bool PlaylistView::Scale::stale() const { return v.s.autom(autoId) < 0; }
+bool PlaylistView::Scale::stale() const { return !v.curvePoints(ref); }
 void PlaylistView::Scale::body(juce::Rectangle<int> r) { lo.setBounds(r.removeFromTop(24).withTrimmedLeft(110)); r.removeFromTop(4); hi.setBounds(r.removeFromTop(24).withTrimmedLeft(110)); r.removeFromTop(8); ok.setBounds(r.removeFromTop(28).removeFromRight(110)); }
 void PlaylistView::Scale::paint(juce::Graphics& g) { Panel::paint(g); labels(g, { &lo, &hi }, { "Tiefster Wert", "Höchster Wert" }); }
 } // namespace ui

@@ -112,7 +112,7 @@ TEST_CASE("parameter changes do not click") {
             for (int i = 0; i < 100; i++) { run(*fx, s, k, k + 128); k += 128; if (i % 10 == 0) std::this_thread::sleep_for(std::chrono::milliseconds(4)); }
         }
         run(*fx, s, k, s.l.size());
-        CHECK(finite(s)); CHECK_MESSAGE(roughness(s, (size_t)sr, s.l.size()) < std::max(.01f, 4 * std::max(steady, roughness(s, s.l.size() - 24000, s.l.size()))), c.id);
+        CHECK(finite(s)); CHECK_MESSAGE(roughness(s, (size_t)sr, s.l.size()) < std::max(.01f, 4 * std::max(steady, roughness(s, s.l.size() - 24000, s.l.size()))), std::string(c.id));
     }
 }
 

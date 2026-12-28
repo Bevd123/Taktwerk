@@ -1,7 +1,7 @@
 // The audio graph: channels, inserts with FX chains, sends, sidechains, audio clips. Port of js/audio/graph.js,
 // plus latency compensation: every path into a node is delayed to the latest one.
 #include "tk/engine.h"
-#include "tk/stretch.h"
+#include "clipvoice.h"
 #include <chrono>
 #include <cstdint>
 
@@ -75,10 +75,6 @@ struct Channel {
     Smooth gain, panner; Ramp mute, presence; Queue q; Buf out; float cost = 0 /* ns, smoothed */;
     float base = 1 /* mute gate as the project says */; int soloGate = -1 /* 0 or 1 while a solo decides */;
 };
-struct Voice {
-    bool on = false, stopping = false, power = false /* equal power fades */; double pos = 0, inc = 0, into = 0, len = 0, fi = 0, fo = 0, left = 0; int64_t k = 0; int stopLeft = 0; float stop = 1;
-};
-struct Clip { SamplePtr s; double speed = 1; int insert = 0, from = -1; bool ghost = false; Smooth gain; Voice v[2]; int cur = 0; bool sounding() const { return v[0].on || v[1].on; } };
 struct Unit {
     std::unique_ptr<Effect> fx; bool has = false, canSc = false, ran = false; int from = -1, lat = 0, sc = 0;
     Ramp gate /* switch or ~on automation */; bool on() const { return gate.t > 0 || gate.y > 0; }
@@ -112,7 +108,7 @@ const Svf::Type kEqType[3] = { Svf::LowShelf, Svf::Peak, Svf::HighShelf };
 struct Mixer::Impl {
     ProjectPtr project; double sr; ThreadPool* pool; const bool offline; Bank bank;
     int nch = 0; float xfade = .5f; std::vector<char> chFaded, insFaded /* has on-automation */; bool isFresh = false, changes = false, rolling = false; int transFrames = 0; float declickDecay = 0;
-    std::vector<std::unique_ptr<Channel>> ch; std::vector<std::unique_ptr<Insert>> ins; std::vector<Clip> clips; std::vector<int> clipSlot; /* project clip -> clips */
+    std::vector<std::unique_ptr<Channel>> ch; std::vector<std::unique_ptr<Insert>> ins; StretchPool spares; std::vector<ClipPlayer> clips; std::shared_ptr<const TempoMap> map; SongClock clock; std::vector<int> clipSlot; /* project clip -> clips */
     std::vector<Cmd> cmds; int ncmds = 0;
     std::vector<int> chJobs, order, levelStart, level, insJobs;
     std::unique_ptr<std::atomic<float>[]> peaks;
@@ -194,6 +190,10 @@ struct Mixer::Impl {
                 if (x.from >= 0) continue;
                 x.fx = detail::effectFactory(f.type); if (!x.fx) continue;
                 Effect& e = *x.fx; e.setOffline(offline); e.prepare(sr); e.setData(f.data.empty() ? std::string_view("{}") : std::string_view(f.data), bank);
+                // an effect whose latency depends on a parameter is told the highest automated value first, so that switching up does not move the signal
+                for (const PAuto& a : P.autos) if (a.addr.kind == ParamAddr::FxParam && a.addr.a == (int)i && a.addr.b == (int)j && a.addr.c < (int)e.def.params.size() && !a.pts.empty()) {
+                    float top = 0; for (const PAutoPoint& q : a.pts) top = std::max(top, q.v); e.setParam(a.addr.c, e.def.params[(size_t)a.addr.c].denorm(top), true);
+                }
                 for (size_t k = 0; k < std::min(f.params.size(), e.def.params.size()); k++) e.setParam((int)k, f.params[k], true);
                 e.setTempo(tempo); e.settle(); x.has = true; x.lat = std::max(0, e.latency());
                 const int sc = e.def.index("sc"); x.canSc = sc >= 0;
@@ -216,28 +216,28 @@ struct Mixer::Impl {
     }
 
     void buildClips(const Impl* base) {
-        const Project& P = *project; clipSlot.assign(P.clips.size(), -1);
+        const Project& P = *project; clipSlot.assign(P.clips.size(), -1); clock.sr = sr;
+        if (std::none_of(P.clips.begin(), P.clips.end(), [](const PClip& c) { return c.type == PClip::Audio; }) && !(base && !base->clips.empty())) return;
+        map = std::make_shared<const TempoMap>(P);
         const std::vector<int> same = base ? matchClips(*base->project, P) : std::vector<int>(P.clips.size(), -1);
-        auto put = [&](Clip&& x, int clip) { ins[(size_t)x.insert]->clips.push_back((int)clips.size()); if (clip >= 0) clipSlot[(size_t)clip] = (int)clips.size(); clips.push_back(std::move(x)); };
-        std::vector<char> taken(base ? base->clips.size() : 0, 0);
+        auto put = [&](ClipPlayer&& x, int clip) { ins[(size_t)x.insert]->clips.push_back((int)clips.size()); if (clip >= 0) clipSlot[(size_t)clip] = (int)clips.size(); clips.push_back(std::move(x)); };
+        auto home = [&](int k) { return k >= 0 && k < (int)ins.size() ? k : 0; };
+        std::vector<char> taken(base ? base->clips.size() : 0, 0); std::vector<const ClipPlayer*> old;
         for (size_t i = 0; i < P.clips.size(); i++) {
             const PClip& c = P.clips[i]; if (c.type != PClip::Audio || c.mute) continue;
-            Clip x; x.insert = c.insert >= 0 && c.insert < (int)ins.size() ? c.insert : 0; smooth(x.gain, c.gain);
-            if (same[i] >= 0 && base->clipSlot[(size_t)same[i]] >= 0) {
-                x.from = base->clipSlot[(size_t)same[i]]; const Clip& was = base->clips[(size_t)x.from]; taken[(size_t)x.from] = 1; x.s = was.s; x.speed = was.speed;
-            } else {
-                SamplePtr s = P.sample(c.sample); if (!s) continue;
-                const double rate = c.rate > 0 ? c.rate : 1; const bool st = c.stretch && (std::abs(rate - 1) > .0005 || c.pitch != 0);
-                if (st || c.reverse) s = clipSample(s, c.reverse, c.stretch, rate, c.pitch);
-                if (!s || s->frames() == 0) continue;
-                x.s = std::move(s); x.speed = c.stretch ? 1 : rate * std::exp2(c.pitch / 12.0);
-            }
-            put(std::move(x), (int)i);
+            const int from = same[i] >= 0 ? base->clipSlot[(size_t)same[i]] : -1;
+            const ClipPlayer* was = from >= 0 ? &base->clips[(size_t)from] : nullptr;
+            SamplePtr s = was && was->sameBuffer(c) ? was->buffer() : ClipPlayer::bufferFor(P, c);
+            if (!s || s->frames() == 0) continue;
+            ClipPlayer x(project, map, (int)i, std::move(s), sr, was); x.from = from; x.insert = home(c.insert); smooth(x.gain, c.gain);
+            if (was) taken[(size_t)from] = 1;
+            put(std::move(x), (int)i); old.push_back(was);
         }
-        for (size_t o = 0; o < taken.size(); o++) if (!taken[o] && !base->clips[o].ghost) {
-            const Clip& was = base->clips[o]; Clip x; x.ghost = true; x.from = (int)o; x.s = was.s; x.speed = was.speed; x.insert = std::min(was.insert, (int)ins.size() - 1); smooth(x.gain, 0);
-            put(std::move(x), -1);
+        for (size_t o = 0; o < taken.size(); o++) if (!taken[o] && !base->clips[o].isGhost) {
+            ClipPlayer x = ClipPlayer::ghost(base->clips[o]); x.from = (int)o; x.insert = home(x.insert); smooth(x.gain, 0);
+            put(std::move(x), -1); old.push_back(nullptr);
         }
+        ClipPlayer::link(clips, old, spares);
     }
 
     /** inserts whose signal could jump: they get the step removed */
@@ -375,11 +375,9 @@ struct Mixer::Impl {
             for (size_t k = 0; k < std::min({ n.params.size(), was.params.size(), x.inst->def.params.size() }); k++) if (n.params[k] != was.params[k]) x.inst->setParam((int)k, n.params[k], false);
         }
         for (size_t i = 0; i < ins.size(); i++) adoptInsert(i, o);
-        for (Clip& x : clips) {
-            if (x.from < 0) continue; const Clip& y = o.clips[(size_t)x.from];
-            x.v[0] = y.v[0]; x.v[1] = y.v[1]; x.cur = y.cur; const float want = x.gain.t; x.gain = y.gain; x.gain.set(want);
-            if (x.ghost) { x.gain.set(y.gain.t); for (int k = 0; k < 2; k++) { x.cur = k; stopClip(x); } }
-        }
+        clock = o.clock; clock.sr = sr;
+        const bool retimed = B.tempo != A.tempo || B.tracks != A.tracks || B.autos != A.autos || B.clips != A.clips;
+        for (ClipPlayer& x : clips) if (x.from >= 0) x.adopt(o.clips[(size_t)x.from], frame, clock, retimed && map && !(B.tempo == A.tempo && map->constant() && o.map && o.map->constant()));
         // runtime sidechain sources (automation) survive unless the project changed them
         for (size_t i = 0; i < ins.size(); i++) for (int j = 0; j < kSlots; j++) {
             Unit& x = ins[i]->slot[j].cur; if (x.from < 0 || !x.canSc) continue;
@@ -515,9 +513,14 @@ struct Mixer::Impl {
                     }
                     break;
                 }
-                case Event::Tempo: broadcast(&e, Op::Tempo, at); break;
-                case Event::Transport: tick = e.tick; rolling = e.playing; for (auto& s : ins) post(s->q, &e, Op::Transport, at); break;
+                case Event::Tempo: {
+                    // the sequencer changes tempo on its 6 tick grid: snapping there keeps the clock from drifting
+                    const double bpm = std::round((double)e.value * 100) / 100; double t = clock.tick(frame + at); if (std::abs(t - std::round(t / 6) * 6) < .05) t = std::round(t / 6) * 6;
+                    clock.set(frame + at, t, 60 / (bpm * kPPQ)); broadcast(&e, Op::Tempo, at); break;
+                }
+                case Event::Transport: clock.set(frame + at, e.tick, clock.at(frame + at).spt); tick = e.tick; rolling = e.playing; for (auto& s : ins) post(s->q, &e, Op::Transport, at); break;
                 case Event::ClipStart: case Event::ClipStop: {
+                    if (e.type == Event::ClipStart) clock.set(frame + at, e.clipTick, e.secPerTick);
                     if (e.clip < 0 || e.clip >= (int)clipSlot.size() || clipSlot[(size_t)e.clip] < 0) break;
                     const int dst = P.clips[(size_t)e.clip].insert;
                     post(ins[(size_t)(validInsert(dst) ? dst : 0)]->q, &e, e.type == Event::ClipStart ? Op::ClipStart : Op::ClipStop, at);
@@ -559,40 +562,6 @@ struct Mixer::Impl {
         }
     }
 
-    /* ---- audio clips ---- */
-    void startClip(const Event& e) {
-        Clip& x = clips[(size_t)clipSlot[(size_t)e.clip]]; const PClip& c = project->clips[(size_t)e.clip]; const double spt = e.secPerTick;
-        stopClip(x);
-        const double into = (e.clipTick - c.t) * spt, off = (c.off * spt + into) * x.speed, left = (c.t + c.d - e.clipTick) * spt;
-        if (off < 0 || off >= x.s->seconds() || left <= 0) return;
-        x.cur ^= 1; Voice& v = x.v[x.cur];
-        v = {}; v.on = true; v.pos = off * x.s->sampleRate; v.inc = x.speed * x.s->sampleRate / sr; v.into = into; v.left = left; v.len = c.d * spt; v.fi = c.fadeIn * spt; v.fo = c.fadeOut * spt; v.power = c.fadeShape == 1;
-    }
-    void stopClip(Clip& x) { Voice& v = x.v[x.cur]; if (v.on && !v.stopping) { v.stopping = true; v.stopLeft = (int)(.03 * sr); } }
-    void renderClip(Clip& x, float* L, float* R, int m) {
-        const float* sl = x.s->left(); const float* sr_ = x.s->right(); const int frames = x.s->frames();
-        float gains[kMaxBlock]; for (int k = 0; k < m; k++) gains[k] = x.gain.next();
-        const float decay = (float)std::exp(-1 / (.004 * sr));
-        for (Voice& v : x.v) {
-            if (!v.on) continue;
-            for (int k = 0; k < m; k++) {
-                const double t = (double)v.k / sr, at = v.into + t, p = v.pos + (double)v.k * v.inc; const int i = (int)p;
-                if (t >= v.left || i >= frames) { v.on = false; break; }
-                auto shaped = [&](double x) { x = clampv(x, 0.0, 1.0); return v.power && x < 1 ? std::sin(x * (double)kPi / 2) : x; };
-                double g = 1;
-                if (v.fi > 0) g = shaped(at / v.fi);
-                if (v.fo > 0) g = std::min(g, shaped((v.len - at) / v.fo));
-                if (v.into > 0 || v.fi > 0) g *= std::min(1.0, t / .003);      // declick a start inside the clip
-                if (v.fo <= 0) g *= std::min(1.0, (v.left - t) / .004);
-                if (v.stopping) { if (--v.stopLeft < 0) { v.on = false; break; } v.stop *= decay; g *= v.stop; }
-                const float f = (float)(p - i), a = (float)g * gains[k];
-                const float l1 = i + 1 < frames ? sl[i + 1] : 0.f, r1 = i + 1 < frames ? sr_[i + 1] : 0.f;
-                const float x = (sl[i] + f * (l1 - sl[i])) * a, y = (sr_[i] + f * (r1 - sr_[i])) * a; L[k] += x - x == 0 ? x : 0.f; R[k] += y - y == 0 ? y : 0.f;
-                v.k++;
-            }
-        }
-    }
-
     /* ---- insert job ---- */
     void apply(Insert& s, const Cmd& m) {
         const Event& e = *m.e;
@@ -600,8 +569,8 @@ struct Mixer::Impl {
             case Op::Param: { const ParamAddr& p = project->autos[(size_t)e.autoIndex].addr; if (p.kind == ParamAddr::Send) sendParam(p.a, p.b, e.value); else insertParam(s, p, e.value); if (frame + m.offset == 0) jump(s, p); break; }
             case Op::Tempo: for (auto& x : s.slot) for (Unit* u : { &x.cur, &x.ghost }) if (u->fx) u->fx->setTempo(e.value); break;
             case Op::Transport: for (auto& x : s.slot) for (Unit* u : { &x.cur, &x.ghost }) if (u->fx) u->fx->transport(e.playing, e.tick); break;
-            case Op::ClipStart: if (s.needed) startClip(e); break;
-            case Op::ClipStop: stopClip(clips[(size_t)clipSlot[(size_t)e.clip]]); break;
+            case Op::ClipStart: if (s.needed) { ClipPlayer& x = clips[(size_t)clipSlot[(size_t)e.clip]]; x.start(e.clipTick, frame + m.offset, e.secPerTick, clock, x.before() < 0 ? nullptr : &clips[(size_t)x.before()]); } break;
+            case Op::ClipStop: clips[(size_t)clipSlot[(size_t)e.clip]].stop(); break;
             default: break;
         }
     }
@@ -708,7 +677,7 @@ struct Mixer::Impl {
             const int end = next >= 0 ? cmds[(size_t)next].offset : n, m = end - at;
             float* l = s.out.l + at; float* r = s.out.r + at;
             bool live = fed;
-            for (int c : s.clips) if (clips[(size_t)c].sounding()) { renderClip(clips[(size_t)c], direct.l + at, direct.r + at, m); live = true; }
+            for (int c : s.clips) if (clips[(size_t)c].sounding()) { clips[(size_t)c].render(direct.l + at, direct.r + at, m, frame + at, clock); live = true; }
             s.directZero = live ? 0 : std::min(s.directZero + m, kForever);
             copy(l, r, direct.l + at, direct.r + at, m); s.direct.run(l, r, m);
             for (Edge& e : s.in) {
@@ -820,7 +789,7 @@ float Mixer::reduction(int insert, int slot) const {
 }
 void Mixer::silence() {
     for (auto& c : i->ch) if (c->inst) c->inst->kill(-1);
-    for (auto& x : i->clips) i->stopClip(x);
+    for (auto& x : i->clips) x.stop();
 }
 bool Mixer::active() const { return i->sounding; }
 } // namespace tk

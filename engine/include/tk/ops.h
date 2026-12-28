@@ -1,6 +1,7 @@
 // Editing operations on a project copy (control thread). They keep every index reference consistent:
 // channel <-> pattern.notes / autos, patterns and autos <-> clips, inserts <-> channel.insert, clip.insert, sends, sidechain parameters, autos.
 #pragma once
+#include <span>
 #include "tk/model.h"
 namespace tk::ops {
 /** current value of a parameter (0 if the address is empty) and its inverse. setValue clamps to the range */
@@ -21,5 +22,17 @@ void removeInsert(Project&, int); void moveInsert(Project&, int from, int to);
 bool canRoute(const Project&, int from, int to);
 void growTracks(Project&, int count); int freeTrack(const Project&, double t, double d, int from = 0);
 std::string addSample(Project&, SamplePtr);                                                                       // returns the id to use in clips and sampler data
+/** the sample, its audio clips and its song entry */
+void removeSample(Project&, const std::string& id);
+/** drops user samples that no clip, channel or effect mentions, and song entries without a sample */
+void cleanSamples(Project&);
+/** removes clips by uid; a group of which only one clip stays is dissolved */
+void removeClips(Project&, std::span<const int64_t> uids);
+/** for freshly duplicated or pasted clips (the copies only): clips that shared a group share a new one, transition records are dropped */
+void regroup(std::span<PClip> copies);
+/** replaces the curve of one parameter; points are sorted and clamped, unusable ones dropped, no points = no curve */
+void setEnv(PClip&, const std::string& param, std::vector<PAutoPoint> points); void clearEnv(PClip&, std::string_view param = {} /* empty: all */);
+/** stores the beat grid, key and sections of a sample, cleaned the same way as on loading; an empty PSong removes the entry */
+void setSong(Project&, const std::string& sampleId, PSong);
 extern const char* const kPalette[10];
 }

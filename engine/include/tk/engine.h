@@ -51,6 +51,8 @@ class Engine {                                                                  
 public:
     explicit Engine(double sampleRate, int workers /* 0 = single threaded, -1 = automatic */); ~Engine();
     void setProject(ProjectPtr); ProjectPtr project() const;                                        // builds a new mixer off the audio thread and swaps it click-free
+    /** loops the song ticks a..b without touching the project's loop; b <= a (or less than 6 ticks) switches it off. Playback that starts before a runs into the range */
+    void setPreviewRange(double a, double b);
     void setMode(Sequencer::Mode, int pattern = 0); void setLoop(bool); void play(); void stop(); void seek(double tick); bool playing() const; double tick() const;
     void noteOn(int channel, const Note&); void noteOff(int channel, int64_t id); void setParam(const ParamAddr&, float);
     void process(float* l, float* r, int n);                                                        // any n

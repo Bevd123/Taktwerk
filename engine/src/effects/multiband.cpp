@@ -75,7 +75,7 @@ private:
     static void copyCoefficients(Svf& to, const Svf& from) { to.a1 = from.a1; to.a2 = from.a2; to.a3 = from.a3; to.m0 = from.m0; to.m1 = from.m1; to.m2 = from.m2; }
 
     const int iDepth, iTime, iUp, iDown, iThr, iX1, iX2, iG[3], iIn, iOut;
-    DynCore band[3]; std::atomic<float> gr { 0 }; Glide x1, x2, gin, gout; double sr = 44100; int ph = 0;
+    DynCore band[3]; std::atomic<float> gr { 0 }; DynGlide x1, x2, gin, gout; double sr = 44100; int ph = 0;
     Svf lo1a, lo1b, hi1a, hi1b, lo2a, lo2b, hi2a, hi2b, ap;
 };
 }

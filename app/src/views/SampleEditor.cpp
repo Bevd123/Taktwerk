@@ -19,7 +19,7 @@ juce::String secs(double t) { return t < 1 ? juce::String(juce::roundToInt(t * 1
 juce::String num(double v, int dec = 2) { auto t = juce::String(v, dec); if (t.containsChar('.')) t = t.trimCharactersAtEnd("0").trimCharactersAtEnd("."); return t.replaceCharacter('.', ','); }
 /** head, middle and tail in one buffer; empty parts are skipped (frames counted exactly) */
 tk::SamplePtr join(const tk::Sample& src, long a, const tk::Sample& mid, long z) {
-    auto o = std::make_shared<tk::Sample>(src); o->bpm = o->bars = 0; const bool st = !src.ch[1].empty() || !mid.ch[1].empty();
+    auto o = std::make_shared<tk::Sample>(src); o->bpm = o->bars = 0; o->file.reset(); o->fileType.clear(); const bool st = !src.ch[1].empty() || !mid.ch[1].empty();
     for (int c = 0; c < (st ? 2 : 1); c++) { const auto& d = src.ch[c && !src.ch[1].empty() ? 1 : 0]; const auto& m = mid.ch[c && !mid.ch[1].empty() ? 1 : 0]; std::vector<float> v; v.reserve((size_t)a + m.size() + d.size() - (size_t)z); v.insert(v.end(), d.begin(), d.begin() + a); v.insert(v.end(), m.begin(), m.end()); v.insert(v.end(), d.begin() + z, d.end()); if (v.empty()) v.push_back(0); o->ch[c] = std::move(v); }
     return o;
 }
@@ -72,6 +72,7 @@ struct SampleEditor::Canvas final : juce::Component {
         for (double q : bpm > 0 ? std::vector<double> { .25, .5, 1, 2, 4, 8, 16, 32, 64, 128, 256 } : std::vector<double> { .001, .002, .005, .01, .02, .05, .1, .2, .5, 1, 2, 5, 10, 20, 30, 60, 120, 300, 600 }) { st = q * unit; if (st / len * w > 52) break; }
         const double o = bpm > 0 ? e.down : 0;
         for (double i = std::floor((e.v0 - o) / st); o + i * st < e.v1; i += 1) {
+            if (e.gridOn && e.grid()) break;
             const double t = o + i * st; const float x = std::round((float)X(t)); const double beat = i * st / unit; const bool bar = bpm > 0 && std::abs(beat / 4 - std::round(beat / 4)) < 1e-6;
             g.setColour(juce::Colour(0xff6d666b)); g.fillRect(x, kOv + 5.f, 1.f, kRul - 5.f); g.setColour(bar ? col::line2 : juce::Colour(0xff232024)); g.fillRect(x, top, 1.f, h - top);
             juce::String lab; if (bpm > 0) { const double b4 = std::floor(beat / 4 + 1e-9), rest = beat - b4 * 4; lab = juce::String((int)b4 + 1) + (rest > 1e-6 ? "." + num(rest + 1).replaceCharacter(',', '.') : juce::String()); } else lab = st < .1 ? juce::String(juce::roundToInt(t * 1000)) + " ms" : num(t) + " s";
@@ -87,6 +88,7 @@ struct SampleEditor::Canvas final : juce::Component {
         for (size_t i = 0; i < e.cuts.size(); i++) { const float x = std::round((float)X(e.cuts[i])); if (x < -20 || x > w) continue; g.setColour(col::warn); g.fillRect(x, (float)kOv, 1.f, h - kOv); g.fillRoundedRectangle(x, kOv + 2.f, 18, 14, 2); g.setColour(juce::Colour(0xff2b2210)); g.setFont(cond(11)); g.drawText(juce::String((int)i + 1), juce::Rectangle<float>(x, kOv + 2.f, 18, 14), juce::Justification::centred, false); }
         if (sel) { g.setColour(col::acc); for (double t : { e.selA, e.selB }) g.fillRect(std::round((float)X(t)), top, 1.f, h - top); }
         const float cx = std::round((float)X(e.cursor)); g.setColour(col::ink); for (float y = top; y < h; y += 6) g.fillRect(cx, y, 1.f, 3.f);
+        if (e.gridOn) e.paintGrid(g, getWidth(), getHeight());
         if (e.playing && playX >= 0) { g.setColour(col::acc); g.fillRect((float)playX, (float)kOv, 1.5f, h - kOv); }
     }
     /** nearest zero crossing, so that selections and cuts do not click */
@@ -98,6 +100,7 @@ struct SampleEditor::Canvas final : juce::Component {
     int cutAt(juce::Point<float> p) const { for (size_t i = 0; i < e.cuts.size(); i++) { const double x = X(e.cuts[i]); if (std::abs(x - p.x) < 5 || (p.y >= kOv && p.y < kOv + kRul && p.x >= x - 2 && p.x < x + 18)) return (int)i; } return -1; }
     void mouseDown(const juce::MouseEvent& ev) override {
         e.grabKeyboardFocus(); const auto p = ev.position; drag = None; moved = false; const double dur = e.duration();
+        if (e.gridOn && e.gridDown(ev)) return;
         if (ev.mods.isPopupMenu()) { auto m = e.contextMenu(T(p.x)); m.showMenuAsync(juce::PopupMenu::Options()); return; }
         if (ev.mods.isMiddleButtonDown()) { drag = Pan; anchor = e.v0; return; }
         if (p.y < kOv) { drag = Over; const double len = e.v1 - e.v0, t = p.x / getWidth() * dur; grab = t >= e.v0 && t <= e.v1 ? t - e.v0 : len / 2; e.setView(t - grab, t - grab + len); return; }
@@ -107,6 +110,7 @@ struct SampleEditor::Canvas final : juce::Component {
         anchor = juce::jlimit(0.0, dur, anchor);
     }
     void mouseDrag(const juce::MouseEvent& ev) override {
+        if (e.gridDrag(ev)) return;
         const auto p = ev.position; if (!moved && std::abs(ev.getDistanceFromDragStartX()) < 3 && std::abs(p.x - ev.mouseDownPosition.x) < 3) return; moved = true; const double dur = e.duration();
         if (drag == Pan) { const double len = e.v1 - e.v0, d = (ev.mouseDownPosition.x - p.x) / getWidth() * len; e.setView(anchor + d, anchor + d + len); }
         else if (drag == Over) { const double len = e.v1 - e.v0, t = p.x / getWidth() * dur; e.setView(t - grab, t - grab + len); }
@@ -118,7 +122,7 @@ struct SampleEditor::Canvas final : juce::Component {
         }
     }
     void mouseUp(const juce::MouseEvent& ev) override {
-        const auto d = drag; drag = None;
+        e.gridUp(); const auto d = drag; drag = None;
         if (d == Cut) { if (!moved) { std::vector<double> t { 0 }; t.insert(t.end(), e.cuts.begin(), e.cuts.end()); t.push_back(e.duration()); e.select(t[cutIdx + 1], t[cutIdx + 2]); e.play(); return; } std::sort(e.cuts.begin(), e.cuts.end()); if (e.cuts != cutsBefore) { auto now = e.cuts; e.cuts = cutsBefore; e.push("Schnitt verschieben"_u, e.hist[(size_t)e.at].buf, now); } }
         else if (d == Select && !moved && !adjust) { e.selA = e.selB = 0; e.cursor = snapZero(anchor); e.refresh(); }
         juce::ignoreUnused(ev);
@@ -127,6 +131,7 @@ struct SampleEditor::Canvas final : juce::Component {
         if (ev.position.y < kOv + kRul) return; std::vector<double> b { 0 }; b.insert(b.end(), e.cuts.begin(), e.cuts.end()); b.push_back(e.duration()); const double t = T(ev.position.x); for (size_t i = b.size() - 1; i-- > 0;) if (b[i] <= t) { e.select(b[i], b[i + 1]); break; }
     }
     void mouseMove(const juce::MouseEvent& ev) override {
+        if (e.gridOn && e.gridHover(ev)) return setMouseCursor(juce::MouseCursor::LeftRightResizeCursor);
         const auto p = ev.position; const bool edge = e.hasSelection() && p.y > kOv + kRul && (std::abs(X(e.selA) - p.x) < 6 || std::abs(X(e.selB) - p.x) < 6);
         setMouseCursor(p.y < kOv ? juce::MouseCursor::PointingHandCursor : edge || cutAt(p) >= 0 ? juce::MouseCursor::LeftRightResizeCursor : juce::MouseCursor::IBeamCursor);
         e.s.hint(secs(juce::jlimit(0.0, e.duration(), T(p.x))) + ", ziehen wählt aus, Strg+Mausrad zoomt"_u);
@@ -161,7 +166,8 @@ SampleEditor::SampleEditor(Session& x, std::string sid, int64_t uid) : View(x), 
     pop(&SampleEditor::stretchMenu, row2, nullptr, "Dehnen", "Länge und Tonhöhe"_u); pop(&SampleEditor::tempoMenu, row2, nullptr, "Tempo/Tonart", "Tempo, Tonart und erste Eins erkennen"); pop(&SampleEditor::sliceMenu, row2, nullptr, "Slices", "Zerlegen"); pop(&SampleEditor::toolMenu, row2, nullptr, "Mehr", "Weitere Werkzeuge");
     for (size_t i = 0; i < 5; i++) add(row3, nullptr, " ", "", [this, i] { if (i < offered.size()) setTempo(offered[i]); });
     for (auto& b : row3) { b->onColour = col::btnHi; b->setVisible(false); }
-    setSize(860, 440); refresh();
+    buildGridBar(); adoptGrid();
+    setSize(860, 440); refresh(); if (song::takeCheckRequest(id)) startCheck();
 }
 /** half, double and the other candidates of the detector; the one closest to the project tempo is marked */
 void SampleEditor::offerTempos() {
@@ -174,33 +180,35 @@ void SampleEditor::offerTempos() {
     }
     if (relayout) layoutBars();
 }
-SampleEditor::~SampleEditor() { if (worker.joinable()) worker.join(); if (playing && s.stopPreview) s.stopPreview(); }
+SampleEditor::~SampleEditor() { analysis.reset(); gridDragging.reset(); tapping.reset(); if (worker.joinable()) worker.join(); if (playing && s.stopPreview) s.stopPreview(); }
 juce::Component& SampleEditor::waveArea() { return *canvas; }
+int SampleEditor::waveWidth() const { return canvas->getWidth(); }
+void SampleEditor::canvasRepaint() { canvas->repaint(); }
 juce::String SampleEditor::sampleName() const { const auto x = s.p().sample(id); return x ? str(x->name) : str(buffer().name); }
 
 void SampleEditor::resized() { layoutBars(); }
 void SampleEditor::layoutBars() {
     auto r = getLocalBounds().reduced(6, 0); r.removeFromTop(4);
-    auto flow = [&](std::vector<std::unique_ptr<Btn>>& row, std::initializer_list<Btn*> right) {
-        int x = r.getX(), y = r.getY(); const int h = 26;
+    auto flow = [&](std::vector<std::unique_ptr<Btn>>& row, std::initializer_list<Btn*> right, int h = 26) {
+        int x = r.getX(), y = r.getY();
         for (auto& b : row) { if (!b->isVisible() || std::find(right.begin(), right.end(), b.get()) != right.end()) continue; const int w = b->getButtonText().isEmpty() ? 28 : b->idealWidth(); if (x + w > r.getRight()) { x = r.getX(); y += h + 3; } b->setBounds(x, y, w, h); x += w + 3; }
         int total = 0; for (auto* b : right) if (b && b->isVisible()) total += b->idealWidth() + 3;
         if (total) { if (x + total > r.getRight()) { x = r.getX(); y += h + 3; } x = std::max(x, r.getRight() - total + 3); for (auto* b : right) if (b && b->isVisible()) { const int w = std::min(b->idealWidth(), r.getRight() - x); b->setBounds(x, y, w, h); x += w + 3; } }
         r.setTop(y + h + 4);
     };
-    Btn* send = row1[8].get(); Btn* as = row1[10].get(); flow(row1, { send, clipB, as, saveB }); flow(row2, {}); if (!offered.empty()) flow(row3, {});
+    Btn* send = row1[8].get(); Btn* as = row1[10].get(); flow(row1, { send, clipB, as, saveB }); if (gridOn) { if (check) flow(row5, {}, 40); else flow(row4, {}); } else { flow(row2, {}); if (!offered.empty()) flow(row3, {}); }
     statusArea = r.removeFromBottom(22); canvas->setBounds(r.withX(0).withWidth(getWidth()));
 }
 void SampleEditor::paint(juce::Graphics& g) { g.fillAll(col::panel); g.setColour(col::ink2); g.setFont(cond(12.5f)); g.drawText(status, statusArea, juce::Justification::centredLeft, true); }
 
 void SampleEditor::refresh() {
     const auto& b = buffer(); juce::String t = secs(b.seconds()) + ", " + num(b.sampleRate / 1000, 1) + " kHz, " + (b.ch[1].empty() ? "Mono" : "Stereo");
-    if (bpm > 0) t << ", " << num(bpm) << " BPM"; if (found.root >= 0) t << ", " << str(tk::st::keyName(found)) << " (" << str(tk::st::camelot(found)) << ")"; if (!cuts.empty()) t << ", " << (int)cuts.size() + 1 << " Slices";
+    if (bpm > 0) t << ", " << num(bpm) << " BPM"; if (found.root >= 0) t << ", " << song::keyText(found.root, found.minor, found.confidence); if (!cuts.empty()) t << ", " << (int)cuts.size() + 1 << " Slices";
     t << (hasSelection() ? ". Auswahl " + secs(selB - selA) + " ab " + secs(selA) : ". Cursor " + secs(cursor)); if (working) t = status;
-    status = t; repaint(statusArea); undoB->setEnabled(at > 0 && !working); redoB->setEnabled(at < (int)hist.size() - 1 && !working); undoB->setTooltip(at > 0 ? "Rückgängig: "_u + hist[(size_t)at].label : "Rückgängig"_u);
+    if (gridOn) t = gridStatus(); status = t; repaint(statusArea); undoB->setEnabled(at > 0 && !working); redoB->setEnabled(at < (int)hist.size() - 1 && !working); undoB->setTooltip(at > 0 ? "Rückgängig: "_u + hist[(size_t)at].label : "Rückgängig"_u);
     const bool own = !builtin(), hasClip = clip && s.clip(clip) && s.clip(clip)->type == tk::PClip::Audio; const bool relayout = saveB->isVisible() != own || clipB->isVisible() != hasClip; saveB->setVisible(own); saveB->setEnabled(dirty()); saveB->setToggleState(dirty(), juce::dontSendNotification); clipB->setVisible(hasClip); playB->setIcon(playing ? "stop" : "play");
     if (relayout) layoutBars();
-    offerTempos();
+    offerTempos(); if (gridOn) { for (auto& b : row3) b->setVisible(false); undoB->setEnabled(s.undoLabel().isNotEmpty()); redoB->setEnabled(s.redoLabel().isNotEmpty()); undoB->setTooltip("Rückgängig: "_u + s.undoLabel()); } gridB->setToggleState(gridOn, juce::dontSendNotification);
     const auto title = (dirty() ? "• "_u : juce::String()) + sampleName(); if (title != getName()) { setName(title); if (auto* p = getParentComponent()) p->repaint(); }
     canvas->repaint();
 }
@@ -217,12 +225,13 @@ void SampleEditor::keep() { auto& h = hist[(size_t)at]; h.cuts = cuts; h.bpm = b
 /** a tempo found or typed now also holds for the other steps of the same length that had none */
 void SampleEditor::learnTempo() { for (auto& h : hist) if (h.bpm <= 0 && h.buf->frames() == buffer().frames()) { h.bpm = bpm; h.down = down; } }
 void SampleEditor::push(const juce::String& label, tk::SamplePtr b, std::vector<double> nc, const Retime& retime) {
+    if (b->file) { auto bare = std::make_shared<tk::Sample>(*b); bare->file.reset(); bare->fileType.clear(); b = bare; }   // edited audio is no longer the file
     keep(); double t = bpm, d = down; if (retime) retime(t, d); hist.resize((size_t)at + 1); if (saved > at) saved = -1;
     if (hist.size() > 24) { hist.erase(hist.begin() + 1); at--; saved = saved > 1 ? saved - 1 : saved == 1 ? -1 : saved; }
     hist.push_back({ label, std::move(b), std::move(nc), t, d }); go(at + 1);
 }
-void SampleEditor::undo() { if (working || at <= 0) return; keep(); go(at - 1); }
-void SampleEditor::redo() { if (working || at >= (int)hist.size() - 1) return; keep(); go(at + 1); }
+void SampleEditor::undo() { if (gridOn) { gridDragging.reset(); tapping.reset(); s.undo(); refresh(); return; } if (working || at <= 0) return; keep(); go(at - 1); }
+void SampleEditor::redo() { if (gridOn) { s.redo(); refresh(); return; } if (working || at >= (int)hist.size() - 1) return; keep(); go(at + 1); }
 /** heavy work (long songs) runs on a thread; work() returns what to do on the message thread */
 void SampleEditor::job(const juce::String& label, std::function<std::function<void()>()> work) {
     if (working) return;
@@ -273,7 +282,7 @@ void SampleEditor::detectTempo() {
     job("Tempo erkennen", [this, sel, a, z, b = hist[(size_t)at].buf] { const tk::SamplePtr x = sel ? tk::st::trim(*b, a, z) : b; const auto c = tk::st::tempoCandidates(*x); const double t = c.empty() ? 0 : c[0], d = t > 0 ? tk::st::detectDownbeat(*x, t) : 0; return std::function<void()>([this, c, t, d, sel, a] { candidates = c; if (t <= 0) return s.toast("Kein eindeutiges Tempo gefunden"); bpm = t; down = std::fmod(d + (sel ? a : 0), 240 / t); learnTempo(); refresh(); s.toast("Tempo: " + num(t) + " BPM"); }); });
 }
 void SampleEditor::detectKey() {
-    job("Tonart erkennen", [this, b = hist[(size_t)at].buf] { const auto k = tk::st::detectKey(*b); return std::function<void()>([this, k] { found = k; refresh(); if (k.root < 0) s.toast("Keine Tonart gefunden"); else s.toast("Tonart: " + str(tk::st::keyName(k)) + " (" + str(tk::st::camelot(k)) + ")" + (k.confidence < .35f ? ", unsicher" : "")); }); });
+    job("Tonart erkennen", [this, b = hist[(size_t)at].buf] { const auto k = tk::st::detectKey(*b); return std::function<void()>([this, k] { found = k; refresh(); if (k.root < 0) s.toast("Keine Tonart gefunden"); else s.toast(song::keyText(k.root, k.minor, k.confidence)); }); });
 }
 void SampleEditor::setTempo(double t) { if (t < 20 || t > 400) return; bpm = t; down = std::fmod(down, 240 / t); learnTempo(); refresh(); }
 void SampleEditor::setFirstBar(double t) { if (bpm <= 0) return; down = std::fmod(t, 240 / bpm); learnTempo(); refresh(); }
@@ -351,8 +360,8 @@ void SampleEditor::sendToSampler() {
     s.ui.channel = cid; s.uiChanged(); s.toast("Channel „"_u + n + "“ hinzugefügt"_u);
 }
 void SampleEditor::sendToPlaylist() {
-    const auto n = sampleName(); std::string sid; s.edit("Audio-Clip einfügen"_u, Playlist | Samples, [&](tk::Project& q) { sid = currentId(q); addAudioClip(q, sid, playlistTick(s)); });
-    s.ui.source = { tk::PClip::Audio, sid }; s.uiChanged(); s.openView("playlist"); s.toast("„"_u + n + "“ liegt in der Playlist"_u);
+    const auto n = sampleName(); std::string sid; int64_t uid = 0; s.edit("Audio-Clip einfügen"_u, Playlist | Samples, [&](tk::Project& q) { sid = currentId(q); uid = addAudioClip(q, sid, playlistTick(s)); song::intoProject(q, uid); });
+    s.ui.source = { tk::PClip::Audio, sid }; s.uiChanged(); s.openView("playlist"); s.toast("„"_u + n + "“ liegt in der Playlist"_u); song::placed(s, uid);
 }
 void SampleEditor::selectionToSample() {
     if (!hasSelection()) return; auto x = std::make_shared<tk::Sample>(*tk::st::trim(buffer(), selA, selB)); x->id = tk::ops::freshId("s"); x->name = utf8(sampleName() + " Auswahl"); x->cat.clear();
@@ -366,8 +375,9 @@ void SampleEditor::selectionToPlaylist() {
 /** the selection, or everything, gets this length */
 void SampleEditor::stretchToSeconds(double seconds) { const double len = hasSelection() ? selB - selA : duration(); if (seconds > 0 && len > 0) stretch(seconds / len, 0); }
 void SampleEditor::stretchTempo(double from, double to) { if (from > 0 && to > 0) stretch(from / to, 0); }
-void SampleEditor::reload() { synced = s.p().sample(id); hist = { { "Original", synced, {}, bpm, down } }; at = saved = 0; cuts.clear(); selA = selB = cursor = 0; v0 = 0; v1 = duration(); canvas->invalidate(); refresh(); }
+void SampleEditor::reload() { synced = s.p().sample(id); adoptGrid(); hist = { { "Original", synced, {}, bpm, down } }; at = saved = 0; cuts.clear(); selA = selB = cursor = 0; v0 = 0; v1 = duration(); canvas->invalidate(); refresh(); }
 void SampleEditor::changed(uint32_t w) {
+    if ((w & State) && song::takeCheckRequest(id)) startCheck();
     if (!(w & (Samples | Whole | Playlist | State))) return; const auto x = s.p().sample(id);
     if (x && x != synced) { if (synced && x->ch[0] == synced->ch[0] && x->ch[1] == synced->ch[1]) synced = x; else if (!dirty()) reload(); else { synced = x; saved = -1; } }   // changed elsewhere (undo, another editor)
     else if (!x && synced) { synced = nullptr; saved = -1; }
@@ -377,12 +387,12 @@ void SampleEditor::changed(uint32_t w) {
 /* ---------- playback ---------- */
 void SampleEditor::play() {
     if (!s.previewSample) return; const bool sel = hasSelection(); playFrom = sel ? selA : loop || cursor > duration() - .01 ? 0 : cursor; playTo = sel ? selB : duration();
-    s.previewSample(tk::st::trim(buffer(), playFrom, playTo)); playStart = juce::Time::getMillisecondCounter(); playing = true; playB->setIcon("stop");
+    s.previewSample(previewBuffer(playFrom, playTo)); playStart = juce::Time::getMillisecondCounter(); playing = true; playB->setIcon("stop");
 }
 void SampleEditor::stopPlaying() { if (!playing) return; playing = false; canvas->playX = -10; if (s.stopPreview) s.stopPreview(); playB->setIcon("play"); canvas->repaint(); }
 void SampleEditor::playToggle() { playing ? stopPlaying() : play(); }
 void SampleEditor::frame(double, bool) {
-    if (!playing) return; double t = playFrom + (juce::Time::getMillisecondCounter() - playStart) * .001;
+    gridFrame(); if (!playing) return; double t = playFrom + (juce::Time::getMillisecondCounter() - playStart) * .001;
     if (t >= playTo) { if (!loop) return stopPlaying(); play(); t = playFrom; }
     const int x = (int)canvas->X(t); if (x != canvas->playX) { canvas->repaint(canvas->playX - 1, kOv, 4, canvas->getHeight()); canvas->playX = x; canvas->repaint(x - 1, kOv, 4, canvas->getHeight()); }
 }
@@ -390,6 +400,7 @@ void SampleEditor::frame(double, bool) {
 /* ---------- keyboard and menus ---------- */
 bool SampleEditor::key(const juce::KeyPress& k) {
     const auto m = k.getModifiers(); const int c = k.getKeyCode();
+    if (check && c == juce::KeyPress::spaceKey) return tapAlong(juce::Time::getMillisecondCounterHiRes(), playPosition()), true;
     if (m.isCommandDown()) { if (c == 'A') return selectAll(), true; if (c == 'C') return copySelection(), true; if (c == 'X') return copySelection(), cutSelection(), true; if (c == 'V') return paste(), true; if (c == 'Z') return m.isShiftDown() ? redo() : undo(), true; if (c == 'Y') return redo(), true; if (c == 'T') return crop(), true; return false; }
     if (c == juce::KeyPress::deleteKey || c == juce::KeyPress::backspaceKey) return cutSelection(), true; if (c == juce::KeyPress::returnKey) return playToggle(), true; if (c == juce::KeyPress::homeKey) return cursor = 0, setView(0, v1 - v0), refresh(), true;
     if (k.getTextCharacter() == '+' || k.getTextCharacter() == '-') return zoom(k.getTextCharacter() == '+' ? 1.5 : 1 / 1.5, cursor), true;

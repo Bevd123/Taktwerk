@@ -43,13 +43,13 @@ void reverbIr(const IrSpec& q, double sr, std::vector<float>& left, std::vector<
 }
 
 class Reverb final : public Effect {
-    const int iMode = p("mode"), iDecay = p("decay"), iSize = p("size"), iPre = p("pre"), iDamp = p("damp"), iEarly = p("early"), iLc = p("lc"), iHc = p("hc"), iWidth = p("width"), iDry = p("dry"), iWet = p("wet");
-    ConvSlot conv; ConvFront front; DryWet mix; Glide side; double sr = 44100; bool started = false, settled = false;
+    const int iMode = p("mode"), iDecay = p("decay"), iSize = p("size"), iPre = p("pre"), iDamp = p("damp"), iEarly = p("early"), iLc = p("lc"), iHc = p("hc"), iWidth = p("width"), iDry = p("dry"), iWet = p("wet"), iFreeze = p("freeze");
+    ConvSlot conv; InputHold hold; ConvFront front; DryWet mix; Glide side; double sr = 44100; bool started = false, settled = false;
     IrSpec spec() const { return { { v[(size_t)iMode], v[(size_t)iSize], v[(size_t)iDecay], v[(size_t)iDamp], v[(size_t)iEarly] } }; }
     void apply(int i, bool now) {
         const float x = v[(size_t)i];
         if (i == iPre) front.setPre(x, now); else if (i == iLc) front.setLowCut(x, now); else if (i == iHc) front.setHighCut(x, now);
-        else if (i == iWidth) side.set((1 + x) / 2, now); else if (i == iDry) mix.setDry(x, now); else if (i == iWet) mix.setWet(x, now);
+        else if (i == iWidth) side.set((1 + x) / 2, now); else if (i == iDry) mix.setDry(x, now); else if (i == iWet) mix.setWet(x, now); else if (i == iFreeze) hold.set(x, now);
     }
 public:
     using Effect::Effect;
@@ -57,7 +57,7 @@ public:
         sr = rate; front.prepare(sr); mix.prepare(sr); side.time(.012, sr); for (int i = 0; i < (int)v.size(); i++) apply(i, true);
         conv.setBuilder([rate](const IrSpec& q, std::vector<float>& l, std::vector<float>& r) { reverbIr(q, 44100, l, r);      // synthesised at the reference rate: same sound at every rate
             resampleIr(l, 44100, rate); resampleIr(r, 44100, rate); });
-        conv.prepare(sr); conv.buildNow(spec()); started = settled = false;
+        conv.prepare(sr, 14.2); conv.setSwitches(1u << 0); hold.prepare(sr); hold.set(v[(size_t)iFreeze], true); conv.buildNow(spec()); started = settled = false;
     }
     void setParam(int i, float x, bool now) override { v[(size_t)i] = x; apply(i, now || !started); }
     void settle() override { if (!conv.matches(spec())) conv.buildNow(spec()); settled = true; }
@@ -67,11 +67,11 @@ public:
         // without settle() the parameters loaded before the first block are built here
         if (!started && !settled && !conv.matches(spec())) conv.buildNow(spec()); else conv.request(spec());
         started = true;
-        float wl[kMaxBlock], wr[kMaxBlock]; front.process(l, r, wl, wr, n); conv.process(wl, wr, wl, wr, n);
+        float wl[kMaxBlock], wr[kMaxBlock]; front.process(l, r, wl, wr, n); hold.process(wl, wr, n); conv.process(wl, wr, wl, wr, n);
         for (int i = 0; i < n; i++) { const float a = (float)side.next(), b = 1 - a, x = wl[i], y = wr[i]; wl[i] = a * x + b * y; wr[i] = b * x + a * y; }
         mix.process(l, r, wl, wr, n);
     }
-    double tail() const override { return conv.irLength() / sr + v[(size_t)iPre] + .05; }
+    double tail() const override { return hold.held() ? 1e9 : conv.irLength() / sr + v[(size_t)iPre] + .05; }
 };
 }
 std::unique_ptr<Effect> make_fx_reverb(const ModuleDef& d) { return std::make_unique<Reverb>(d); }
